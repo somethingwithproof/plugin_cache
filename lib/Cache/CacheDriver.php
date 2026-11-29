@@ -54,6 +54,31 @@ interface CacheDriver {
 	public function setRaw(string $group, string $key, string $payload, int $ttlSeconds, array $tags = []): bool;
 
 	/**
+	 * Store a raw JSON envelope only if the specified single-flight lock is still held by $token.
+	 *
+	 * Performs the lock ownership check and write atomically in backends that support it
+	 * so a paused producer whose lease expired cannot overwrite a newer replacement.
+	 *
+	 * @param string $group Validated cache group name.
+	 * @param string $key Validated cache key.
+	 * @param string $payload JSON-encoded envelope string.
+	 * @param int $ttlSeconds Expiration in seconds (0 = no expiration).
+	 * @param string $lockKey Unique lock identifier.
+	 * @param string $token Caller-owned token from acquireLock().
+	 * @param list<string> $tags Validated cache tags associated with this entry.
+	 * @return bool True when the lock was held and the entry was written; false otherwise.
+	 */
+	public function setRawIfLockHeld(
+		string $group,
+		string $key,
+		string $payload,
+		int $ttlSeconds,
+		string $lockKey,
+		string $token,
+		array $tags = [],
+	): bool;
+
+	/**
 	 * Delete a single cache entry.
 	 *
 	 * @param string $group Validated cache group name.
@@ -61,6 +86,19 @@ interface CacheDriver {
 	 * @return bool True if an entry was removed, false otherwise.
 	 */
 	public function delete(string $group, string $key): bool;
+
+	/**
+	 * Delete a single cache entry only when the stored raw payload still matches $expectedPayload.
+	 *
+	 * Prevents a reader observing an expired, corrupt, or tag-stale snapshot from
+	 * deleting a fresh replacement written concurrently by another worker.
+	 *
+	 * @param string $group Validated cache group name.
+	 * @param string $key Validated cache key.
+	 * @param string $expectedPayload Exact raw JSON envelope previously read.
+	 * @return bool True if the matching entry was removed, false otherwise.
+	 */
+	public function deleteIfMatches(string $group, string $key, string $expectedPayload): bool;
 
 	/**
 	 * Flush all entries belonging to a specific cache group.

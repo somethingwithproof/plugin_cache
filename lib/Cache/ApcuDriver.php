@@ -27,7 +27,22 @@ namespace Somethingwithproof\Cache\Cache;
  * Uses generation counters for flushGroup() and flushAll() so flushing this
  * plugin's namespace never evicts unrelated PHP applications sharing APCu.
  */
-final class ApcuDriver implements CacheDriver {
+final class ApcuDriver implements CacheDriver, SharedCounterDriver {
+	/**
+	 * Canonical telemetry counter names tracked in shared APCu memory.
+	 *
+	 * @var list<string>
+	 */
+	private const COUNTER_NAMES = [
+		'hits',
+		'misses',
+		'writes',
+		'evictions',
+		'tagInvalidations',
+		'earlyRecomputes',
+		'lockAcquisitions',
+		'lockContentions',
+	];
 	/**
 	 * Prefix applied to every APCu key managed by this driver.
 	 */
@@ -97,6 +112,44 @@ final class ApcuDriver implements CacheDriver {
 	}
 
 	/**
+	 * Store a raw JSON envelope only when the specified single-flight lock is still held by $token.
+	 *
+	 * Note: ext-apcu does not provide multi-key transactions; this verifies lock token
+	 * ownership immediately prior to writing so expired producers do not overwrite replacements.
+	 *
+	 * @param string $group Validated cache group name.
+	 * @param string $key Validated cache key.
+	 * @param string $payload JSON-encoded envelope string.
+	 * @param int $ttlSeconds Expiration in seconds (0 = no expiration).
+	 * @param string $lockKey Lock identifier.
+	 * @param string $token Caller-owned lock token.
+	 * @param list<string> $tags Validated cache tags.
+	 * @return bool
+	 */
+	public function setRawIfLockHeld(
+		string $group,
+		string $key,
+		string $payload,
+		int $ttlSeconds,
+		string $lockKey,
+		string $token,
+		array $tags = [],
+	): bool {
+		if (!$this->store->isEnabled()) {
+			return false;
+		}
+
+		$success = false;
+		$current = $this->store->fetch($this->lockKey($lockKey), $success);
+
+		if (!$success || !is_string($current) || !hash_equals($current, $token)) {
+			return false;
+		}
+
+		return $this->setRaw($group, $key, $payload, $ttlSeconds, $tags);
+	}
+
+	/**
 	 * Delete a single entry from APCu.
 	 *
 	 * @param string $group Validated cache group name.
@@ -109,6 +162,21 @@ final class ApcuDriver implements CacheDriver {
 		}
 
 		return $this->store->delete($this->entryKey($group, $key));
+	}
+
+	/**
+	 * Skip read-path deletion in APCu because ext-apcu lacks atomic string compare-and-delete.
+	 *
+	 * Leaving expiration and replacement to native TTL and subsequent writes guarantees
+	 * a reader observing a stale snapshot can never delete a concurrent replacement.
+	 *
+	 * @param string $group Validated cache group name.
+	 * @param string $key Validated cache key.
+	 * @param string $expectedPayload Previously observed raw JSON envelope.
+	 * @return bool Always false.
+	 */
+	public function deleteIfMatches(string $group, string $key, string $expectedPayload): bool {
+		return false;
 	}
 
 	/**
@@ -336,6 +404,54 @@ final class ApcuDriver implements CacheDriver {
 	}
 
 	/**
+	 * Atomically increment shared installation-wide telemetry counters in APCu.
+	 *
+	 * @param array<string, int> $deltas Map of counter name to positive delta.
+	 * @return void
+	 */
+	public function recordCounters(array $deltas): void {
+		if (!$this->store->isEnabled()) {
+			return;
+		}
+
+		foreach ($deltas as $name => $delta) {
+			if ($delta <= 0) {
+				continue;
+			}
+
+			$key = $this->metricKey($name);
+
+			if ($this->store->inc($key, $delta) === false && !$this->store->add($key, $delta, 0)) {
+				$this->store->inc($key, $delta);
+			}
+		}
+	}
+
+	/**
+	 * Read installation-wide telemetry counters stored in APCu.
+	 *
+	 * @return array<string, int>
+	 */
+	public function readCounters(): array {
+		if (!$this->store->isEnabled()) {
+			return [];
+		}
+
+		$totals = [];
+
+		foreach (self::COUNTER_NAMES as $name) {
+			$success = false;
+			$val     = $this->store->fetch($this->metricKey($name), $success);
+
+			if ($success && is_int($val) && $val >= 0) {
+				$totals[$name] = $val;
+			}
+		}
+
+		return $totals;
+	}
+
+	/**
 	 * Build the generation-scoped APCu storage key for an entry.
 	 *
 	 * @param string $group Validated cache group name.
@@ -437,5 +553,15 @@ final class ApcuDriver implements CacheDriver {
 	 */
 	private function lockKey(string $lockKey): string {
 		return $this->prefix . 'lock:' . $lockKey;
+	}
+
+	/**
+	 * Return the APCu key for a shared telemetry counter.
+	 *
+	 * @param string $name Counter name.
+	 * @return string
+	 */
+	private function metricKey(string $name): string {
+		return $this->prefix . 'metric:' . $name;
 	}
 }

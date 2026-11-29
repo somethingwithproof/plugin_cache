@@ -28,11 +28,21 @@ namespace Somethingwithproof\Cache\Cache;
  * logical DB selection, socket timeouts, atomic SET NX EX locks, INCR/MGET
  * Drupal cache tag checksums, and prefix-scoped SCAN flushes.
  */
-final class RedisDriver implements CacheDriver {
+final class RedisDriver implements CacheDriver, SharedCounterDriver {
 	/**
 	 * Chunk size in bytes for buffered socket reads (64 KiB).
 	 */
 	private const READ_CHUNK_BYTES = 65536;
+
+	/**
+	 * Server-side Lua script for atomic compare-and-delete (lock release and snapshot-checked delete).
+	 */
+	private const COMPARE_AND_DELETE_LUA = 'if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("DEL", KEYS[1]) else return 0 end';
+
+	/**
+	 * Server-side Lua script for atomic lock-fenced cache publication.
+	 */
+	private const SET_IF_LOCK_HELD_LUA = 'if redis.call("GET", KEYS[1]) == ARGV[1] then if tonumber(ARGV[3]) > 0 then redis.call("SET", KEYS[2], ARGV[2], "EX", ARGV[3]) else redis.call("SET", KEYS[2], ARGV[2]) end return 1 end return 0';
 
 	/**
 	 * Active stream socket resource or null when disconnected.
@@ -74,6 +84,7 @@ final class RedisDriver implements CacheDriver {
 	 * @param string|null $password Optional Redis AUTH password resolved at runtime.
 	 * @param string $prefix Key namespace prefix applied to all keys.
 	 * @param (callable(string, float, resource): (resource|false))|null $streamFactory Optional socket factory for testing.
+	 * @param int $maxScanIterations Optional SCAN iteration ceiling (0 = scan until cursor returns 0).
 	 */
 	public function __construct(
 		private readonly string $host = '127.0.0.1',
@@ -84,6 +95,7 @@ final class RedisDriver implements CacheDriver {
 		private readonly ?string $password = null,
 		private readonly string $prefix = 'cacti:',
 		?callable $streamFactory = null,
+		private readonly int $maxScanIterations = 0,
 	) {
 		$this->streamFactory = $streamFactory;
 	}
@@ -141,6 +153,41 @@ final class RedisDriver implements CacheDriver {
 	}
 
 	/**
+	 * Atomically write a cache entry only if the specified single-flight lock is still held by $token.
+	 *
+	 * @param string $group Validated cache group name.
+	 * @param string $key Validated cache key.
+	 * @param string $payload JSON-encoded envelope string.
+	 * @param int $ttlSeconds Expiration in seconds (0 = no expiration).
+	 * @param string $lockKey Lock identifier.
+	 * @param string $token Caller-owned lock token.
+	 * @param list<string> $tags Validated cache tags.
+	 * @return bool
+	 */
+	public function setRawIfLockHeld(
+		string $group,
+		string $key,
+		string $payload,
+		int $ttlSeconds,
+		string $lockKey,
+		string $token,
+		array $tags = [],
+	): bool {
+		$written = $this->command([
+			'EVAL',
+			self::SET_IF_LOCK_HELD_LUA,
+			'2',
+			$this->lockKey($lockKey),
+			$this->entryKey($group, $key),
+			$token,
+			$payload,
+			(string) max(0, $ttlSeconds),
+		]);
+
+		return is_int($written) && $written > 0;
+	}
+
+	/**
 	 * Delete a single key from Redis.
 	 *
 	 * @param string $group Validated cache group name.
@@ -154,24 +201,48 @@ final class RedisDriver implements CacheDriver {
 	}
 
 	/**
-	 * Delete all keys matching this cache group's prefix via SCAN + DEL.
+	 * Atomically delete a single key only if its stored value still matches $expectedPayload.
+	 *
+	 * @param string $group Validated cache group name.
+	 * @param string $key Validated cache key.
+	 * @param string $expectedPayload Expected raw JSON envelope.
+	 * @return bool
+	 */
+	public function deleteIfMatches(string $group, string $key, string $expectedPayload): bool {
+		$deleted = $this->command([
+			'EVAL',
+			self::COMPARE_AND_DELETE_LUA,
+			'1',
+			$this->entryKey($group, $key),
+			$expectedPayload,
+		]);
+
+		return is_int($deleted) && $deleted > 0;
+	}
+
+	/**
+	 * Delete all keys matching this cache group's literal prefix via SCAN + DEL.
 	 *
 	 * @param string $group Validated cache group name.
 	 * @return int
 	 */
 	public function flushGroup(string $group): int {
-		return $this->deleteByPattern($this->prefix . 'e:' . $group . ':*');
+		$literalPrefix = $this->prefix . 'e:' . $group . ':';
+
+		return $this->deleteByPattern(self::escapeGlob($literalPrefix) . '*', $literalPrefix);
 	}
 
 	/**
-	 * Delete all cache entries under this driver's prefix via SCAN + DEL.
+	 * Delete all cache entries under this driver's literal prefix via SCAN + DEL.
 	 *
 	 * Never executes global FLUSHDB so co-located Redis workloads stay untouched.
 	 *
 	 * @return int
 	 */
 	public function flushAll(): int {
-		return $this->deleteByPattern($this->prefix . 'e:*');
+		$literalPrefix = $this->prefix . 'e:';
+
+		return $this->deleteByPattern(self::escapeGlob($literalPrefix) . '*', $literalPrefix);
 	}
 
 	/**
@@ -217,13 +288,19 @@ final class RedisDriver implements CacheDriver {
 	 *
 	 * @param list<string> $tags Validated cache tags.
 	 * @return array<string, int>
+	 * @throws CacheException When Redis returns a non-integer reply for INCR.
 	 */
 	public function incrementTags(array $tags): array {
 		$result = [];
 
 		foreach ($tags as $tag) {
-			$val          = $this->command(['INCR', $this->tagKey($tag)]);
-			$result[$tag] = is_int($val) ? $val : 0;
+			$val = $this->command(['INCR', $this->tagKey($tag)]);
+
+			if (!is_int($val)) {
+				throw new CacheException(sprintf('Failed to increment cache tag "%s" in Redis.', $tag));
+			}
+
+			$result[$tag] = $val;
 		}
 
 		return $result;
@@ -251,21 +328,20 @@ final class RedisDriver implements CacheDriver {
 	}
 
 	/**
-	 * Release a single-flight lock after verifying token ownership.
+	 * Atomically compare the stored lock token and delete the lock on Redis using Lua EVAL.
 	 *
 	 * @param string $lockKey Lock identifier.
 	 * @param string $token Caller-owned token.
 	 * @return bool
 	 */
 	public function releaseLock(string $lockKey, string $token): bool {
-		$key     = $this->lockKey($lockKey);
-		$current = $this->command(['GET', $key]);
-
-		if (!is_string($current) || !hash_equals($current, $token)) {
-			return false;
-		}
-
-		$deleted = $this->command(['DEL', $key]);
+		$deleted = $this->command([
+			'EVAL',
+			self::COMPARE_AND_DELETE_LUA,
+			'1',
+			$this->lockKey($lockKey),
+			$token,
+		]);
 
 		return is_int($deleted) && $deleted > 0;
 	}
@@ -280,7 +356,7 @@ final class RedisDriver implements CacheDriver {
 		$entryPrefix = $this->prefix . 'e:';
 		$prefixLen   = strlen($entryPrefix);
 
-		foreach ($this->scanKeys($entryPrefix . '*') as $fullKey) {
+		foreach ($this->scanKeys(self::escapeGlob($entryPrefix) . '*') as $fullKey) {
 			if (!str_starts_with($fullKey, $entryPrefix)) {
 				continue;
 			}
@@ -348,6 +424,51 @@ final class RedisDriver implements CacheDriver {
 		} catch (CacheException) {
 			return false;
 		}
+	}
+
+	/**
+	 * Atomically increment shared installation-wide telemetry counters in a Redis hash.
+	 *
+	 * @param array<string, int> $deltas Map of counter name to positive delta.
+	 * @return void
+	 */
+	public function recordCounters(array $deltas): void {
+		$key = $this->metricsKey();
+
+		foreach ($deltas as $name => $delta) {
+			if ($delta <= 0) {
+				continue;
+			}
+
+			$this->command(['HINCRBY', $key, $name, (string) $delta]);
+		}
+	}
+
+	/**
+	 * Read installation-wide telemetry counters from the Redis metrics hash.
+	 *
+	 * @return array<string, int>
+	 */
+	public function readCounters(): array {
+		$response = $this->command(['HGETALL', $this->metricsKey()]);
+
+		if (!is_array($response)) {
+			return [];
+		}
+
+		$totals = [];
+		$count  = count($response);
+
+		for ($i = 0; $i + 1 < $count; $i += 2) {
+			$name = $response[$i] ?? null;
+			$val  = $response[$i + 1] ?? null;
+
+			if (is_string($name) && is_numeric($val)) {
+				$totals[$name] = max(0, (int) $val);
+			}
+		}
+
+		return $totals;
 	}
 
 	/**
@@ -601,18 +722,26 @@ final class RedisDriver implements CacheDriver {
 	}
 
 	/**
-	 * Read an exact RESP2 bulk payload followed by its trailing CRLF directly from the socket buffer.
+	 * Read an exact RESP2 bulk payload followed by its required trailing CRLF from the socket buffer.
 	 *
 	 * @param resource $socket Open stream socket.
 	 * @param int $length Exact payload length in bytes excluding trailing CRLF.
 	 * @return string
-	 * @throws CacheException On premature EOF or timeout.
+	 * @throws CacheException On premature EOF, timeout, or invalid bulk terminator framing.
 	 */
 	private function readBulkPayload($socket, int $length): string {
 		$needed = $length + 2;
 
 		while (($this->readLength - $this->readOffset) < $needed) {
 			$this->fillReadBuffer($socket, 'Unexpected EOF or timeout reading RESP2 bulk payload from Redis.');
+		}
+
+		$termOffset = $this->readOffset + $length;
+
+		if ($this->readBuffer[$termOffset] !== "\r" || $this->readBuffer[$termOffset + 1] !== "\n") {
+			$this->disconnect();
+
+			throw new CacheException('Invalid RESP2 bulk reply terminator from Redis.');
 		}
 
 		$data             = $length === 0 ? '' : substr($this->readBuffer, $this->readOffset, $length);
@@ -659,10 +788,15 @@ final class RedisDriver implements CacheDriver {
 	}
 
 	/**
-	 * Iterate matching keys via Redis SCAN with bounded batch count.
+	 * Iterate matching keys via Redis SCAN until cursor returns '0'.
 	 *
-	 * @param string $pattern Redis glob match pattern.
+	 * Throws CacheException if Redis returns a malformed SCAN reply or if a configured
+	 * iteration limit is reached with a nonzero cursor, so callers never treat a
+	 * partial scan as a complete flush.
+	 *
+	 * @param string $pattern Escaped Redis glob match pattern.
 	 * @return list<string>
+	 * @throws CacheException On malformed SCAN reply or incomplete scan exceeding maxScanIterations.
 	 */
 	private function scanKeys(string $pattern): array {
 		$cursor  = '0';
@@ -672,33 +806,44 @@ final class RedisDriver implements CacheDriver {
 		do {
 			$response = $this->command(['SCAN', $cursor, 'MATCH', $pattern, 'COUNT', '200']);
 
-			if (!is_array($response) || count($response) < 2) {
-				break;
+			if (!is_array($response) || count($response) < 2 || !is_scalar($response[0]) || !is_array($response[1])) {
+				throw new CacheException('Malformed Redis SCAN response.');
 			}
 
-			$cursor = is_scalar($response[0]) ? (string) $response[0] : '0';
-			$batch  = is_array($response[1]) ? $response[1] : [];
+			$cursor = (string) $response[0];
 
-			foreach ($batch as $key) {
+			foreach ($response[1] as $key) {
 				if (is_string($key)) {
 					$matched[] = $key;
 				}
 			}
 
 			$loops++;
-		} while ($cursor !== '0' && $loops < 1000);
+
+			if ($this->maxScanIterations > 0 && $loops >= $this->maxScanIterations && $cursor !== '0') {
+				throw new CacheException(sprintf('Redis SCAN did not complete within %d iterations.', $this->maxScanIterations));
+			}
+		} while ($cursor !== '0');
 
 		return $matched;
 	}
 
 	/**
-	 * Delete all keys matching a namespace pattern in batches.
+	 * Delete all keys matching an escaped namespace pattern and literal prefix in batches.
 	 *
-	 * @param string $pattern Redis glob match pattern.
+	 * @param string $pattern Escaped Redis glob match pattern.
+	 * @param string $literalPrefix Exact literal prefix every deleted key must begin with.
 	 * @return int Total deleted keys.
 	 */
-	private function deleteByPattern(string $pattern): int {
-		$keys    = $this->scanKeys($pattern);
+	private function deleteByPattern(string $pattern, string $literalPrefix): int {
+		$keys    = [];
+
+		foreach ($this->scanKeys($pattern) as $candidate) {
+			if (str_starts_with($candidate, $literalPrefix)) {
+				$keys[] = $candidate;
+			}
+		}
+
 		$deleted = 0;
 
 		foreach (array_chunk($keys, 100) as $chunk) {
@@ -711,6 +856,16 @@ final class RedisDriver implements CacheDriver {
 		}
 
 		return $deleted;
+	}
+
+	/**
+	 * Escape Redis SCAN MATCH glob metacharacters so prefixes match literally.
+	 *
+	 * @param string $literal Raw literal prefix.
+	 * @return string Glob-escaped prefix.
+	 */
+	private static function escapeGlob(string $literal): string {
+		return str_replace(['\\', '*', '?', '[', ']'], ['\\\\', '\\*', '\\?', '\\[', '\\]'], $literal);
 	}
 
 	/**
@@ -742,5 +897,14 @@ final class RedisDriver implements CacheDriver {
 	 */
 	private function lockKey(string $lockKey): string {
 		return $this->prefix . 'lock:' . $lockKey;
+	}
+
+	/**
+	 * Build the namespaced Redis hash key for installation-wide telemetry counters.
+	 *
+	 * @return string
+	 */
+	private function metricsKey(): string {
+		return $this->prefix . 'metrics';
 	}
 }

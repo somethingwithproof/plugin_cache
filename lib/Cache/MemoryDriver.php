@@ -223,6 +223,40 @@ final class MemoryDriver implements CacheDriver {
 	}
 
 	/**
+	 * Store a raw JSON envelope only if the single-flight lock is still held by $token.
+	 *
+	 * @param string $group Validated cache group name.
+	 * @param string $key Validated cache key.
+	 * @param string $payload JSON-encoded envelope string.
+	 * @param int $ttlSeconds Expiration in seconds (0 = no expiration).
+	 * @param string $lockKey Lock identifier.
+	 * @param string $token Caller-owned lock token.
+	 * @param list<string> $tags Validated cache tags.
+	 * @return bool
+	 */
+	public function setRawIfLockHeld(
+		string $group,
+		string $key,
+		string $payload,
+		int $ttlSeconds,
+		string $lockKey,
+		string $token,
+		array $tags = [],
+	): bool {
+		$now = $this->clock !== null ? ($this->clock)() : time();
+
+		if (!isset($this->locks[$lockKey]) || $this->locks[$lockKey]['expiresAt'] <= $now) {
+			return false;
+		}
+
+		if (!hash_equals($this->locks[$lockKey]['token'], $token)) {
+			return false;
+		}
+
+		return $this->setRaw($group, $key, $payload, $ttlSeconds, $tags);
+	}
+
+	/**
 	 * Delete a single entry from resident queues.
 	 *
 	 * @param string $group Validated cache group name.
@@ -233,6 +267,26 @@ final class MemoryDriver implements CacheDriver {
 		$id = $group . "\0" . $key;
 
 		if (!isset($this->entries[$id])) {
+			return false;
+		}
+
+		$this->removeResident($id);
+
+		return true;
+	}
+
+	/**
+	 * Delete a single resident entry only if its stored payload matches $expectedPayload.
+	 *
+	 * @param string $group Validated cache group name.
+	 * @param string $key Validated cache key.
+	 * @param string $expectedPayload Expected raw JSON envelope.
+	 * @return bool
+	 */
+	public function deleteIfMatches(string $group, string $key, string $expectedPayload): bool {
+		$id = $group . "\0" . $key;
+
+		if (!isset($this->entries[$id]) || $this->entries[$id]['payload'] !== $expectedPayload) {
 			return false;
 		}
 
@@ -453,43 +507,30 @@ final class MemoryDriver implements CacheDriver {
 	}
 
 	/**
-	 * Ensure space is available for a new admission according to S3-FIFO queue budgets.
+	 * Ensure space is available for a new admission according to S3-FIFO capacity rules.
+	 *
+	 * Entries are never evicted while total resident occupancy is below capacity; once
+	 * full, the small-queue budget selects whether to evict from S or M.
 	 *
 	 * @param bool $admitToMain True when the key hit ghost queue G and enters M directly.
 	 * @return void
 	 */
 	private function ensureCapacityForInsert(bool $admitToMain): void {
-		if (count($this->entries) < $this->capacity) {
-			if (!$admitToMain && count($this->smallQueue) >= $this->smallCapacity) {
-				$this->evictSmall();
-			} elseif ($admitToMain && count($this->mainQueue) >= $this->mainCapacity) {
-				$this->evictMain();
-			}
-
-			return;
-		}
-
-		if ($admitToMain) {
-			if (count($this->mainQueue) > 0) {
-				$this->evictMain();
-			} else {
-				$this->evictSmall();
-			}
-
-			return;
-		}
-
-		if (count($this->smallQueue) >= $this->smallCapacity) {
-			$this->evictSmall();
-		} else {
-			$this->evictMain();
-		}
-
 		while (count($this->entries) >= $this->capacity) {
-			if (count($this->smallQueue) > 0) {
+			if ($admitToMain) {
+				if (count($this->mainQueue) > 0) {
+					$this->evictMain();
+				} elseif (count($this->smallQueue) > 0) {
+					$this->evictSmall();
+				} else {
+					break;
+				}
+			} elseif (count($this->smallQueue) >= $this->smallCapacity) {
 				$this->evictSmall();
 			} elseif (count($this->mainQueue) > 0) {
 				$this->evictMain();
+			} elseif (count($this->smallQueue) > 0) {
+				$this->evictSmall();
 			} else {
 				break;
 			}
@@ -514,7 +555,7 @@ final class MemoryDriver implements CacheDriver {
 			if ($this->entries[$id]['freq'] > 0) {
 				$promoted = $this->entries[$id];
 
-				while (count($this->mainQueue) >= $this->mainCapacity) {
+				while (count($this->mainQueue) >= $this->mainCapacity && count($this->entries) >= $this->capacity) {
 					$this->evictMain();
 				}
 
@@ -524,8 +565,7 @@ final class MemoryDriver implements CacheDriver {
 				$this->mainQueue[$id] = true;
 				$this->promotions++;
 
-				// Stop once both total capacity and small-queue budget have room for the pending insert.
-				if (count($this->entries) < $this->capacity && count($this->smallQueue) < $this->smallCapacity) {
+				if (count($this->entries) < $this->capacity) {
 					return;
 				}
 

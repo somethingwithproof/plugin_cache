@@ -29,9 +29,15 @@ namespace Somethingwithproof\Cache\Cache;
  */
 final class JsonCodec {
 	/**
-	 * Maximum JSON nesting depth accepted during encoding and decoding.
+	 * Maximum JSON nesting depth accepted during decoding.
 	 */
 	public const MAX_DEPTH = 32;
+
+	/**
+	 * Maximum JSON nesting depth permitted during encoding so every encoded
+	 * payload is guaranteed decodable at MAX_DEPTH across PHP 8.2+ runtimes.
+	 */
+	public const ENCODE_DEPTH = self::MAX_DEPTH - 1;
 
 	/**
 	 * Encode a cache envelope with value, tag checksums, timestamps, and XFetch delta.
@@ -122,7 +128,7 @@ final class JsonCodec {
 		}
 
 		try {
-			$encoded = json_encode($data, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION, self::MAX_DEPTH);
+			$encoded = json_encode($data, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION, self::ENCODE_DEPTH);
 		} catch (\JsonException $error) {
 			throw new CacheException('JSON encoding failed: ' . $error->getMessage(), 0, $error);
 		}

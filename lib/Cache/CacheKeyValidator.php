@@ -135,7 +135,7 @@ final class CacheKeyValidator {
 			throw new CacheException(sprintf('Too many cache tags: maximum is %d.', self::MAX_TAGS));
 		}
 
-		$result = array_keys($unique);
+		$result = array_map('strval', array_keys($unique));
 		sort($result, SORT_STRING);
 
 		return $result;

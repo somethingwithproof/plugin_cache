@@ -30,7 +30,7 @@ use Somethingwithproof\Cache\Db\DbAdapter;
  * expired-row pruning, and atomic ON DUPLICATE KEY UPDATE increments for
  * Drupal-style tag invalidation counters.
  */
-final class MariaDbDriver implements CacheDriver {
+final class MariaDbDriver implements CacheDriver, SharedCounterDriver {
 	/**
 	 * Database adapter executing prepared SQL queries.
 	 */
@@ -85,7 +85,10 @@ final class MariaDbDriver implements CacheDriver {
 		$expiresAt = is_numeric($row['expires_at'] ?? null) ? (int) $row['expires_at'] : 0;
 
 		if ($expiresAt > 0 && $expiresAt <= $now) {
-			$this->db->execute('DELETE FROM plugin_cache_entries WHERE cache_id = ?', [$id]);
+			$this->db->execute(
+				'DELETE FROM plugin_cache_entries WHERE cache_id = ? AND expires_at > 0 AND expires_at <= ?',
+				[$id, $now]
+			);
 
 			return null;
 		}
@@ -124,6 +127,68 @@ final class MariaDbDriver implements CacheDriver {
 	}
 
 	/**
+	 * Atomically upsert a cache entry only when the specified lock row is still held by $token.
+	 *
+	 * @param string $group Validated cache group name.
+	 * @param string $key Validated cache key.
+	 * @param string $payload JSON-encoded envelope string.
+	 * @param int $ttlSeconds Expiration in seconds (0 = no expiration).
+	 * @param string $lockKey Lock identifier.
+	 * @param string $token Caller-owned lock token.
+	 * @param list<string> $tags Validated cache tags.
+	 * @return bool
+	 */
+	public function setRawIfLockHeld(
+		string $group,
+		string $key,
+		string $payload,
+		int $ttlSeconds,
+		string $lockKey,
+		string $token,
+		array $tags = [],
+	): bool {
+		$id        = CacheKeyValidator::entryId($group, $key);
+		$lockId    = CacheKeyValidator::entryId(CacheKeyValidator::RESERVED_GROUP, $lockKey);
+		$now       = ($this->clock)();
+		$expiresAt = $ttlSeconds > 0 ? $now + $ttlSeconds : 0;
+		$tagsJson  = JsonCodec::encode($tags, 65536);
+		$bytes     = strlen($payload);
+
+		$ok = $this->db->execute(
+			'INSERT INTO plugin_cache_entries (cache_id, cache_group, cache_key, payload_json, tags_json, created_at, expires_at, payload_bytes)
+			 SELECT ?, ?, ?, ?, ?, ?, ?, ?
+			 FROM plugin_cache_entries AS lock_row
+			 WHERE lock_row.cache_id = ?
+			   AND lock_row.cache_group = ?
+			   AND lock_row.payload_json = ?
+			   AND lock_row.expires_at > ?
+			 LOCK IN SHARE MODE
+			 ON DUPLICATE KEY UPDATE
+			   payload_json = VALUES(payload_json),
+			   tags_json = VALUES(tags_json),
+			   created_at = VALUES(created_at),
+			   expires_at = VALUES(expires_at),
+			   payload_bytes = VALUES(payload_bytes)',
+			[
+				$id,
+				$group,
+				$key,
+				$payload,
+				$tagsJson,
+				$now,
+				$expiresAt,
+				$bytes,
+				$lockId,
+				CacheKeyValidator::RESERVED_GROUP,
+				$token,
+				$now,
+			]
+		);
+
+		return $ok && $this->db->affectedRows() > 0;
+	}
+
+	/**
 	 * Delete a single entry from plugin_cache_entries.
 	 *
 	 * @param string $group Validated cache group name.
@@ -134,6 +199,27 @@ final class MariaDbDriver implements CacheDriver {
 		$id = CacheKeyValidator::entryId($group, $key);
 
 		if (!$this->db->execute('DELETE FROM plugin_cache_entries WHERE cache_id = ?', [$id])) {
+			return false;
+		}
+
+		return $this->db->affectedRows() > 0;
+	}
+
+	/**
+	 * Atomically delete a single entry only if its stored payload matches $expectedPayload.
+	 *
+	 * @param string $group Validated cache group name.
+	 * @param string $key Validated cache key.
+	 * @param string $expectedPayload Expected raw JSON envelope.
+	 * @return bool
+	 */
+	public function deleteIfMatches(string $group, string $key, string $expectedPayload): bool {
+		$id = CacheKeyValidator::entryId($group, $key);
+
+		if (!$this->db->execute(
+			'DELETE FROM plugin_cache_entries WHERE cache_id = ? AND payload_json = ?',
+			[$id, $expectedPayload]
+		)) {
 			return false;
 		}
 
@@ -216,6 +302,7 @@ final class MariaDbDriver implements CacheDriver {
 	 *
 	 * @param list<string> $tags Validated cache tags.
 	 * @return array<string, int>
+	 * @throws CacheException When incrementing any tag fails in MariaDB.
 	 */
 	public function incrementTags(array $tags): array {
 		if ($tags === []) {
@@ -225,7 +312,7 @@ final class MariaDbDriver implements CacheDriver {
 		$now = ($this->clock)();
 
 		foreach ($tags as $tag) {
-			$this->db->execute(
+			$ok = $this->db->execute(
 				'INSERT INTO plugin_cache_tags (tag, invalidations, updated_at)
 				 VALUES (?, 1, ?)
 				 ON DUPLICATE KEY UPDATE
@@ -233,6 +320,10 @@ final class MariaDbDriver implements CacheDriver {
 				   updated_at = VALUES(updated_at)',
 				[$tag, $now]
 			);
+
+			if (!$ok) {
+				throw new CacheException(sprintf('Failed to increment cache tag "%s" in MariaDB.', $tag));
+			}
 		}
 
 		return $this->getTagChecksums($tags);
@@ -375,5 +466,51 @@ final class MariaDbDriver implements CacheDriver {
 		$count = $this->db->fetchCell('SELECT COUNT(*) FROM plugin_cache_entries');
 
 		return is_numeric($count);
+	}
+
+	/**
+	 * Atomically add positive counter deltas into plugin_cache_metrics.
+	 *
+	 * @param array<string, int> $deltas Map of counter name to positive delta.
+	 * @return void
+	 */
+	public function recordCounters(array $deltas): void {
+		$now = ($this->clock)();
+
+		foreach ($deltas as $name => $delta) {
+			if ($delta <= 0) {
+				continue;
+			}
+
+			$this->db->execute(
+				'INSERT INTO plugin_cache_metrics (metric_name, metric_value, updated_at)
+				 VALUES (?, ?, ?)
+				 ON DUPLICATE KEY UPDATE
+				   metric_value = metric_value + VALUES(metric_value),
+				   updated_at = VALUES(updated_at)',
+				[$name, $delta, $now]
+			);
+		}
+	}
+
+	/**
+	 * Read installation-wide aggregated telemetry counters from plugin_cache_metrics.
+	 *
+	 * @return array<string, int>
+	 */
+	public function readCounters(): array {
+		$rows   = $this->db->fetchAssoc('SELECT metric_name, metric_value FROM plugin_cache_metrics');
+		$totals = [];
+
+		foreach ($rows as $row) {
+			$name = $row['metric_name'] ?? null;
+			$val  = $row['metric_value'] ?? null;
+
+			if (is_string($name) && is_numeric($val)) {
+				$totals[$name] = max(0, (int) $val);
+			}
+		}
+
+		return $totals;
 	}
 }

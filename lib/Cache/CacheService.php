@@ -120,6 +120,22 @@ final class CacheService {
 	private int $lockContentions = 0;
 
 	/**
+	 * Unflushed counter deltas awaiting batched persistence to SharedCounterDriver backends.
+	 *
+	 * @var array<string, int>
+	 */
+	private array $pendingCounters = [
+		'hits'             => 0,
+		'misses'           => 0,
+		'writes'           => 0,
+		'evictions'        => 0,
+		'tagInvalidations' => 0,
+		'earlyRecomputes'  => 0,
+		'lockAcquisitions' => 0,
+		'lockContentions'  => 0,
+	];
+
+	/**
 	 * Construct a CacheService around a CacheDriver.
 	 *
 	 * @param CacheDriver $driver Backend storage driver.
@@ -155,6 +171,46 @@ final class CacheService {
 	}
 
 	/**
+	 * Flush any pending telemetry counter deltas to shared storage on shutdown.
+	 */
+	public function __destruct() {
+		try {
+			$this->flushMetrics();
+		} catch (\Throwable) {
+			// Best-effort telemetry flush; never throw during PHP shutdown.
+		}
+	}
+
+	/**
+	 * Persist buffered counter deltas into shared backend storage when supported by the driver.
+	 *
+	 * @return void
+	 */
+	public function flushMetrics(): void {
+		if (!$this->driver instanceof SharedCounterDriver) {
+			return;
+		}
+
+		$deltas = [];
+
+		foreach ($this->pendingCounters as $name => $delta) {
+			if ($delta > 0) {
+				$deltas[$name] = $delta;
+			}
+		}
+
+		if ($deltas === []) {
+			return;
+		}
+
+		$this->driver->recordCounters($deltas);
+
+		foreach ($deltas as $name => $delta) {
+			$this->pendingCounters[$name] = max(0, $this->pendingCounters[$name] - $delta);
+		}
+	}
+
+	/**
 	 * Return the active backend CacheDriver instance.
 	 *
 	 * @return CacheDriver
@@ -176,12 +232,12 @@ final class CacheService {
 		$envelope = $this->readEnvelope($key, $group);
 
 		if ($envelope === null) {
-			$this->misses++;
+			$this->incrementCounter('misses');
 
 			return $default;
 		}
 
-		$this->hits++;
+		$this->incrementCounter('hits');
 
 		return $envelope['v'];
 	}
@@ -233,7 +289,7 @@ final class CacheService {
 		$deleted    = $this->driver->delete($validGroup, $validKey);
 
 		if ($deleted) {
-			$this->evictions++;
+			$this->incrementCounter('evictions');
 		}
 
 		return $deleted;
@@ -274,71 +330,96 @@ final class CacheService {
 		$validTtl   = CacheKeyValidator::validateTtl($ttl ?? $this->defaultTtl);
 		$activeBeta = $beta !== null ? max(0.0, $beta) : $this->xfetchBeta;
 
-		$nowFloat = $this->nowFloat();
-		$envelope = $this->readEnvelopeValidated($validKey, $validGroup, (int) floor($nowFloat));
+		$initial = $this->readEnvelopeWithMeta($validKey, $validGroup);
 
-		if ($envelope !== null) {
-			if ($this->shouldEarlyRecompute($envelope, $nowFloat, $activeBeta)) {
+		if ($initial !== null) {
+			if ($this->shouldEarlyRecompute($initial['envelope'], $initial['nowFloat'], $activeBeta)) {
 				$lockKey = CacheKeyValidator::entryId($validGroup, $validKey);
 				$token   = bin2hex(random_bytes(16));
 
 				if ($this->driver->acquireLock($lockKey, $token, $this->lockTtl)) {
-					$this->lockAcquisitions++;
-					$this->earlyRecomputes++;
+					$this->incrementCounter('lockAcquisitions');
 
 					try {
-						return $this->computeAndStore($validKey, $validGroup, $validTtl, $validTags, $callback);
+						$recheck = $this->readEnvelopeWithMeta($validKey, $validGroup);
+
+						if ($recheck !== null && $recheck['raw'] !== $initial['raw']) {
+							$this->incrementCounter('hits');
+
+							return $recheck['envelope']['v'];
+						}
+
+						$this->incrementCounter('earlyRecomputes');
+
+						return $this->computeAndStore(
+							$validKey,
+							$validGroup,
+							$validTtl,
+							$validTags,
+							$callback,
+							$lockKey,
+							$token
+						);
 					} finally {
 						$this->driver->releaseLock($lockKey, $token);
 					}
 				}
 
-				$this->lockContentions++;
+				$this->incrementCounter('lockContentions');
 			}
 
-			$this->hits++;
+			$this->incrementCounter('hits');
 
-			return $envelope['v'];
+			return $initial['envelope']['v'];
 		}
 
-		$this->misses++;
+		$this->incrementCounter('misses');
 
 		$lockKey = CacheKeyValidator::entryId($validGroup, $validKey);
 		$token   = bin2hex(random_bytes(16));
 
 		if ($this->driver->acquireLock($lockKey, $token, $this->lockTtl)) {
-			$this->lockAcquisitions++;
+			$this->incrementCounter('lockAcquisitions');
 
 			try {
-				$recheck = $this->readEnvelopeValidated($validKey, $validGroup, (int) floor($this->nowFloat()));
+				$recheck = $this->readEnvelopeWithMeta($validKey, $validGroup);
 
 				if ($recheck !== null) {
-					return $recheck['v'];
+					return $recheck['envelope']['v'];
 				}
 
-				return $this->computeAndStore($validKey, $validGroup, $validTtl, $validTags, $callback);
+				return $this->computeAndStore(
+					$validKey,
+					$validGroup,
+					$validTtl,
+					$validTags,
+					$callback,
+					$lockKey,
+					$token
+				);
 			} finally {
 				$this->driver->releaseLock($lockKey, $token);
 			}
 		}
 
-		$this->lockContentions++;
+		$this->incrementCounter('lockContentions');
 
 		for ($attempt = 0; $attempt < $this->lockWaitRetries; $attempt++) {
 			if ($this->lockWaitMicros > 0) {
 				usleep($this->lockWaitMicros);
 			}
 
-			$waited = $this->readEnvelopeValidated($validKey, $validGroup, (int) floor($this->nowFloat()));
+			$waited = $this->readEnvelopeWithMeta($validKey, $validGroup);
 
 			if ($waited !== null) {
-				$this->hits++;
+				$this->incrementCounter('hits');
 
-				return $waited['v'];
+				return $waited['envelope']['v'];
 			}
 		}
 
-		return $this->computeAndStore($validKey, $validGroup, $validTtl, $validTags, $callback);
+		// Lock remains held by another producer; return freshly computed value without overwriting their publication.
+		return $callback();
 	}
 
 	/**
@@ -351,7 +432,7 @@ final class CacheService {
 	public function flushGroup(string $group): int {
 		$validGroup = CacheKeyValidator::validateGroup($group);
 		$removed    = $this->driver->flushGroup($validGroup);
-		$this->evictions += $removed;
+		$this->incrementCounter('evictions', $removed);
 
 		return $removed;
 	}
@@ -363,7 +444,7 @@ final class CacheService {
 	 */
 	public function flushAll(): int {
 		$removed = $this->driver->flushAll();
-		$this->evictions += $removed;
+		$this->incrementCounter('evictions', $removed);
 
 		return $removed;
 	}
@@ -375,7 +456,7 @@ final class CacheService {
 	 */
 	public function pruneExpired(): int {
 		$removed = $this->driver->pruneExpired((int) floor($this->nowFloat()));
-		$this->evictions += $removed;
+		$this->incrementCounter('evictions', $removed);
 
 		return $removed;
 	}
@@ -384,8 +465,8 @@ final class CacheService {
 	 * Invalidate all cache entries associated with one or more Drupal-style cache tags.
 	 *
 	 * @param list<string> $tags Tag strings such as ['device:42', 'plugin:redfish'].
-	 * @return int Number of distinct tags invalidated.
-	 * @throws CacheException When any tag fails validation.
+	 * @return int Number of distinct tags actually incremented by the backend.
+	 * @throws CacheException When any tag fails validation or backend increment fails.
 	 */
 	public function invalidateTags(array $tags): int {
 		$validTags = CacheKeyValidator::validateTags($tags);
@@ -394,9 +475,16 @@ final class CacheService {
 			return 0;
 		}
 
-		$this->driver->incrementTags($validTags);
-		$count = count($validTags);
-		$this->tagInvalidations += $count;
+		$updated = $this->driver->incrementTags($validTags);
+		$count   = 0;
+
+		foreach ($validTags as $tag) {
+			if (($updated[$tag] ?? 0) > 0) {
+				$count++;
+			}
+		}
+
+		$this->incrementCounter('tagInvalidations', $count);
 
 		return $count;
 	}
@@ -411,7 +499,7 @@ final class CacheService {
 	}
 
 	/**
-	 * Return combined service counters and live backend metrics.
+	 * Return combined service counters (installation-wide for shared drivers) and live backend metrics.
 	 *
 	 * @return array{
 	 *   driver: string,
@@ -433,22 +521,46 @@ final class CacheService {
 	 * }
 	 */
 	public function stats(): array {
-		$metrics  = $this->driver->metrics();
-		$lookups  = $this->hits + $this->misses;
-		$hitRatio = $lookups > 0 ? round($this->hits / $lookups, 4) : 0.0;
-
-		return [
-			'driver'           => $metrics['driver'],
-			'healthy'          => $metrics['healthy'],
+		$metrics = $this->driver->metrics();
+		$counters = [
 			'hits'             => $this->hits,
 			'misses'           => $this->misses,
-			'hitRatio'         => $hitRatio,
 			'writes'           => $this->writes,
 			'evictions'        => $this->evictions,
 			'tagInvalidations' => $this->tagInvalidations,
 			'earlyRecomputes'  => $this->earlyRecomputes,
 			'lockAcquisitions' => $this->lockAcquisitions,
 			'lockContentions'  => $this->lockContentions,
+		];
+
+		if ($metrics['healthy'] && $this->driver instanceof SharedCounterDriver) {
+			try {
+				$this->flushMetrics();
+				$shared = $this->driver->readCounters();
+
+				foreach ($counters as $name => $_local) {
+					$counters[$name] = max(0, ($shared[$name] ?? 0) + $this->pendingCounters[$name]);
+				}
+			} catch (\Throwable) {
+				// Fall back to process counters if shared counter read fails transiently.
+			}
+		}
+
+		$lookups  = $counters['hits'] + $counters['misses'];
+		$hitRatio = $lookups > 0 ? round($counters['hits'] / $lookups, 4) : 0.0;
+
+		return [
+			'driver'           => $metrics['driver'],
+			'healthy'          => $metrics['healthy'],
+			'hits'             => $counters['hits'],
+			'misses'           => $counters['misses'],
+			'hitRatio'         => $hitRatio,
+			'writes'           => $counters['writes'],
+			'evictions'        => $counters['evictions'],
+			'tagInvalidations' => $counters['tagInvalidations'],
+			'earlyRecomputes'  => $counters['earlyRecomputes'],
+			'lockAcquisitions' => $counters['lockAcquisitions'],
+			'lockContentions'  => $counters['lockContentions'],
 			'entries'          => $metrics['entries'],
 			'expired'          => $metrics['expired'],
 			'bytes'            => $metrics['bytes'],
@@ -487,13 +599,15 @@ final class CacheService {
 	}
 
 	/**
-	 * Invoke the producer callback, measure recomputation delta, and store the result.
+	 * Capture tag checksums, invoke the producer callback, measure delta, and publish fenced by lock.
 	 *
 	 * @param string $validKey Validated cache key.
 	 * @param string $validGroup Validated cache group name.
 	 * @param int $validTtl Validated TTL in seconds.
 	 * @param list<string> $validTags Validated cache tags.
 	 * @param callable(): mixed $callback Producer callback.
+	 * @param string|null $lockKey Single-flight lock key when publishing under a held lock.
+	 * @param string|null $lockToken Single-flight lock token when publishing under a held lock.
 	 * @return mixed Produced value.
 	 */
 	private function computeAndStore(
@@ -502,13 +616,27 @@ final class CacheService {
 		int $validTtl,
 		array $validTags,
 		callable $callback,
+		?string $lockKey = null,
+		?string $lockToken = null,
 	): mixed {
-		$started = $this->nowFloat();
-		$value   = $callback();
-		$ended   = $this->nowFloat();
-		$delta   = max(0.0, $ended - $started);
+		$tagChecksums = $validTags !== [] ? $this->driver->getTagChecksums($validTags) : [];
+		$started      = $this->nowFloat();
+		$value        = $callback();
+		$ended        = $this->nowFloat();
+		$delta        = max(0.0, $ended - $started);
 
-		$this->writeEnvelopeValidated($validKey, $value, $validTtl, $validGroup, $validTags, $delta, (int) floor($ended));
+		$this->writeEnvelopeValidated(
+			$validKey,
+			$value,
+			$validTtl,
+			$validGroup,
+			$validTags,
+			$delta,
+			(int) floor($ended),
+			$tagChecksums,
+			$lockKey,
+			$lockToken
+		);
 
 		return $value;
 	}
@@ -559,6 +687,9 @@ final class CacheService {
 	 * @param list<string> $validTags Validated cache tags.
 	 * @param float $deltaSeconds Measured computation duration in seconds.
 	 * @param int $now Current Unix timestamp in seconds.
+	 * @param array<string, int>|null $tagChecksums Pre-captured tag checksums (null fetches current checksums).
+	 * @param string|null $lockKey Single-flight lock key for fenced writes.
+	 * @param string|null $lockToken Single-flight lock token for fenced writes.
 	 * @return bool
 	 * @throws CacheException When JSON encoding fails or exceeds payload bounds.
 	 */
@@ -570,23 +701,30 @@ final class CacheService {
 		array $validTags,
 		float $deltaSeconds,
 		int $now,
+		?array $tagChecksums = null,
+		?string $lockKey = null,
+		?string $lockToken = null,
 	): bool {
-		$expiresAt    = $validTtl > 0 ? $now + $validTtl : 0;
-		$tagChecksums = $validTags !== [] ? $this->driver->getTagChecksums($validTags) : [];
+		$expiresAt         = $validTtl > 0 ? $now + $validTtl : 0;
+		$resolvedChecksums = $tagChecksums ?? ($validTags !== [] ? $this->driver->getTagChecksums($validTags) : []);
 
 		$encoded = JsonCodec::encodeEnvelope(
 			$value,
-			$tagChecksums,
+			$resolvedChecksums,
 			$now,
 			$expiresAt,
 			$deltaSeconds,
 			$this->maxPayloadBytes
 		);
 
-		$ok = $this->driver->setRaw($validGroup, $validKey, $encoded, $validTtl, $validTags);
+		if ($lockKey !== null && $lockToken !== null) {
+			$ok = $this->driver->setRawIfLockHeld($validGroup, $validKey, $encoded, $validTtl, $lockKey, $lockToken, $validTags);
+		} else {
+			$ok = $this->driver->setRaw($validGroup, $validKey, $encoded, $validTtl, $validTags);
+		}
 
 		if ($ok) {
-			$this->writes++;
+			$this->incrementCounter('writes');
 		}
 
 		return $ok;
@@ -603,43 +741,42 @@ final class CacheService {
 	private function readEnvelope(string $key, string $group): ?array {
 		$validKey   = CacheKeyValidator::validateKey($key);
 		$validGroup = CacheKeyValidator::validateGroup($group);
+		$result     = $this->readEnvelopeWithMeta($validKey, $validGroup);
 
-		return $this->readEnvelopeValidated($validKey, $validGroup, null);
+		return $result !== null ? $result['envelope'] : null;
 	}
 
 	/**
-	 * Read, decode, expiry-check, and tag-verify an envelope for pre-validated key and group.
+	 * Read, decode, expiry-check, and tag-verify an envelope using a post-read clock sample.
 	 *
 	 * @param string $validKey Validated cache key.
 	 * @param string $validGroup Validated cache group name.
-	 * @param int|null $nowSeconds Optional pre-sampled Unix timestamp in seconds.
-	 * @return array{v: mixed, t: array<string, int>, c: int, e: int, d: float}|null
+	 * @return array{envelope: array{v: mixed, t: array<string, int>, c: int, e: int, d: float}, raw: string, nowFloat: float}|null
 	 */
-	private function readEnvelopeValidated(string $validKey, string $validGroup, ?int $nowSeconds): ?array {
+	private function readEnvelopeWithMeta(string $validKey, string $validGroup): ?array {
 		$raw = $this->driver->getRaw($validGroup, $validKey);
 
 		if ($raw === null) {
 			return null;
 		}
 
+		$nowFloat = $this->nowFloat();
 		$envelope = JsonCodec::decodeEnvelope($raw);
 
 		if ($envelope === null) {
-			$this->driver->delete($validGroup, $validKey);
-			$this->evictions++;
+			if ($this->driver->deleteIfMatches($validGroup, $validKey, $raw)) {
+				$this->incrementCounter('evictions');
+			}
 
 			return null;
 		}
 
-		if ($envelope['e'] > 0) {
-			$now = $nowSeconds ?? (int) floor($this->nowFloat());
-
-			if ($envelope['e'] <= $now) {
-				$this->driver->delete($validGroup, $validKey);
-				$this->evictions++;
-
-				return null;
+		if ($envelope['e'] > 0 && $envelope['e'] <= (int) floor($nowFloat)) {
+			if ($this->driver->deleteIfMatches($validGroup, $validKey, $raw)) {
+				$this->incrementCounter('evictions');
 			}
+
+			return null;
 		}
 
 		if ($envelope['t'] !== []) {
@@ -647,14 +784,48 @@ final class CacheService {
 
 			foreach ($envelope['t'] as $tag => $storedChecksum) {
 				if (($current[$tag] ?? 0) !== $storedChecksum) {
-					$this->driver->delete($validGroup, $validKey);
-					$this->evictions++;
+					if ($this->driver->deleteIfMatches($validGroup, $validKey, $raw)) {
+						$this->incrementCounter('evictions');
+					}
 
 					return null;
 				}
 			}
 		}
 
-		return $envelope;
+		return [
+			'envelope' => $envelope,
+			'raw'      => $raw,
+			'nowFloat' => $nowFloat,
+		];
+	}
+
+	/**
+	 * Increment both the process-local counter field and its unflushed shared-metrics delta.
+	 *
+	 * @param string $name Canonical counter name.
+	 * @param int $by Non-negative increment amount.
+	 * @return void
+	 */
+	private function incrementCounter(string $name, int $by = 1): void {
+		if ($by <= 0) {
+			return;
+		}
+
+		match ($name) {
+			'hits'             => $this->hits += $by,
+			'misses'           => $this->misses += $by,
+			'writes'           => $this->writes += $by,
+			'evictions'        => $this->evictions += $by,
+			'tagInvalidations' => $this->tagInvalidations += $by,
+			'earlyRecomputes'  => $this->earlyRecomputes += $by,
+			'lockAcquisitions' => $this->lockAcquisitions += $by,
+			'lockContentions'  => $this->lockContentions += $by,
+			default            => null,
+		};
+
+		if (array_key_exists($name, $this->pendingCounters)) {
+			$this->pendingCounters[$name] += $by;
+		}
 	}
 }
