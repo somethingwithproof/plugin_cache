@@ -17,6 +17,15 @@
  * more details.
  */
 
+$pluginRoot = dirname(__DIR__);
+
+if (defined('CACTI_VERSION') && function_exists('db_execute_prepared')) {
+	require_once $pluginRoot . '/setup.php';
+	cache_boot();
+
+	return;
+}
+
 $cactiRoot = rtrim((string) getenv('CACTI_PATH'), '/');
 
 if ($cactiRoot === '' || !is_file($cactiRoot . '/include/cli_check.php')) {
@@ -29,14 +38,29 @@ chdir($cactiRoot);
 
 /*
  * PHPUnit 11.5 includes bootstrap scripts inside Application::loadBootstrapScript()
- * (method scope) rather than global scope. Bind Cacti's core configuration and
- * database identity variables to global scope before loading cli_check.php, and
- * mirror any remaining newly introduced variables into $GLOBALS afterward.
+ * (method scope) rather than global scope. Prefer tests/run-integration.php which
+ * loads cli_check.php in genuine global scope; bind core Cacti globals here as a
+ * fallback when phpunit is invoked directly.
  */
 global $config,
 	$no_http_headers,
 	$cacti_version,
 	$cacti_session_name,
+	$cacti_country,
+	$cacti_locale,
+	$cacti_textdomains,
+	$i18n,
+	$i18n_date_placeholders,
+	$lang2locale,
+	$path2calendar,
+	$path2colorpicker,
+	$path2ms,
+	$path2msfilter,
+	$path2timepicker,
+	$conn_mode,
+	$is_request_ajax,
+	$local_db_cnn_id,
+	$remote_db_cnn_id,
 	$url_path,
 	$database_type,
 	$database_default,
@@ -91,7 +115,7 @@ foreach (get_defined_vars() as $varName => $varValue) {
 	}
 }
 
-require_once dirname(__DIR__) . '/setup.php';
+require_once $pluginRoot . '/setup.php';
 cache_boot();
 
 if (is_string($previousCwd)) {

@@ -23,7 +23,7 @@
   },
   "scripts": {
     "test": "phpunit -c phpunit.xml",
-    "test:integration": "phpunit -c phpunit-integration.xml",
+    "test:integration": "php tests/run-integration.php",
     "phpstan": "phpstan analyse -c phpstan.neon --memory-limit=1G --no-progress"
   },
   "config": {
