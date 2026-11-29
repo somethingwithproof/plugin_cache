@@ -92,7 +92,12 @@ if [ "${1:-}" = "--check" ]; then
 		[ -z "$(msgattrib --only-fuzzy --no-obsolete "$po")" ] || { echo "ERROR: $po has fuzzy entries" >&2; rc=1; }
 		[ -z "$(msgattrib --untranslated --no-obsolete "$po")" ] || { echo "ERROR: $po has untranslated entries" >&2; rc=1; }
 
-		if msgattrib --no-obsolete --no-wrap "$po" | grep -E '^msgstr' | grep -qE '%[0-9]+\$'; then
+		if msgattrib --no-obsolete --no-wrap "$po" | awk '
+			/^msgstr(\[[0-9]+\])?[[:space:]]/ { in_msgstr = 1 }
+			in_msgstr && !/^msgstr/ && !/^"/ { in_msgstr = 0 }
+			in_msgstr && /%[0-9]+\$/ { found = 1; exit }
+			END { exit(found ? 0 : 1) }
+		'; then
 			echo "ERROR: $po uses a positional placeholder such as %1\$d, which Cacti prints literally" >&2
 			rc=1
 		fi

@@ -359,7 +359,7 @@ msgstr "已租用"
 
 #: lib/Ui/PagesRenderer.php
 msgid "Completed"
-msgstr "完成时间"
+msgstr "已完成"
 
 #: lib/Ui/PagesRenderer.php
 msgid "Dead-Letter"

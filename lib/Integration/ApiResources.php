@@ -61,10 +61,11 @@ final class ApiResources {
 						$rows    = [];
 
 						foreach ($service->groups() as $group => $entries) {
-							$rows[] = [
-								'id'      => $group,
-								'name'    => 'cacheGroups/' . $group,
-								'group'   => $group,
+							$groupName = (string) $group;
+							$rows[]    = [
+								'id'      => $groupName,
+								'name'    => 'cacheGroups/' . $groupName,
+								'group'   => $groupName,
 								'entries' => $entries,
 								'driver'  => $driver,
 							];
@@ -104,10 +105,11 @@ final class ApiResources {
 						$rows = [];
 
 						foreach ($queueFactory()->status() as $name => $counts) {
-							$rows[] = [
-								'id'            => $name,
-								'name'          => 'cacheQueues/' . $name,
-								'queue'         => $name,
+							$queueName = (string) $name;
+							$rows[]    = [
+								'id'            => $queueName,
+								'name'          => 'cacheQueues/' . $queueName,
+								'queue'         => $queueName,
 								'pending'       => $counts['pending'],
 								'leased'        => $counts['leased'],
 								'completed'     => $counts['completed'],

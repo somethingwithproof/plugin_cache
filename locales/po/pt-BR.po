@@ -359,7 +359,7 @@ msgstr "Em concessão"
 
 #: lib/Ui/PagesRenderer.php
 msgid "Completed"
-msgstr "Concluída em"
+msgstr "Concluídos"
 
 #: lib/Ui/PagesRenderer.php
 msgid "Dead-Letter"

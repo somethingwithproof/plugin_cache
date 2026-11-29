@@ -359,7 +359,7 @@ msgstr "Kiralanmış"
 
 #: lib/Ui/PagesRenderer.php
 msgid "Completed"
-msgstr "Tamamlanma"
+msgstr "Tamamlanan"
 
 #: lib/Ui/PagesRenderer.php
 msgid "Dead-Letter"

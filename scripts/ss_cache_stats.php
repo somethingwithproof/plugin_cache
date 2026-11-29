@@ -25,8 +25,6 @@
  * unsupported PHP runtimes, unhealthy backends, or collection errors.
  */
 
-error_reporting(0);
-
 if (!isset($called_by_script_server)) {
 	if (PHP_SAPI !== 'cli') {
 		exit(1);

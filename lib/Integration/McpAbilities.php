@@ -40,6 +40,11 @@ final class McpAbilities {
 	];
 
 	/**
+	 * Maximum records returned per page for bounded list abilities.
+	 */
+	private const MAX_PAGE_ITEMS = 256;
+
+	/**
 	 * Register cache-get-stats, cache-list-groups, and cache-queue-status on an
 	 * AbilitiesRegistrar-compatible object.
 	 *
@@ -124,11 +129,14 @@ final class McpAbilities {
 
 		$registrar->register('cache-list-groups', [
 			'label'        => 'List cache groups',
-			'description'  => 'Return active cache group names and their entry counts without exposing entry keys or values.',
+			'description'  => 'Return active cache group names and their entry counts (paginated up to 256 items per page) without exposing entry keys or values.',
 			'category'     => 'system',
 			'input_schema' => [
-				'type'                 => 'object',
-				'properties'           => new \stdClass(),
+				'type'       => 'object',
+				'properties' => [
+					'offset' => ['type' => 'integer', 'minimum' => 0],
+					'limit'  => ['type' => 'integer', 'minimum' => 1, 'maximum' => self::MAX_PAGE_ITEMS],
+				],
 				'additionalProperties' => false,
 			],
 			'output_schema' => [
@@ -137,7 +145,7 @@ final class McpAbilities {
 					'driver' => ['type' => 'string', 'maxLength' => 32],
 					'groups' => [
 						'type'     => 'array',
-						'maxItems' => 256,
+						'maxItems' => self::MAX_PAGE_ITEMS,
 						'items'    => [
 							'type'       => 'object',
 							'properties' => [
@@ -148,35 +156,52 @@ final class McpAbilities {
 							'additionalProperties' => false,
 						],
 					],
+					'total'   => ['type' => 'integer', 'minimum' => 0],
+					'offset'  => ['type' => 'integer', 'minimum' => 0],
+					'limit'   => ['type' => 'integer', 'minimum' => 1, 'maximum' => self::MAX_PAGE_ITEMS],
+					'hasMore' => ['type' => 'boolean'],
 				],
-				'required'             => ['driver', 'groups'],
+				'required'             => ['driver', 'groups', 'total', 'offset', 'limit', 'hasMore'],
 				'additionalProperties' => false,
 			],
 			'annotations' => self::ANNOTATIONS,
 			'permission'  => $permissionCheck,
 			'execute'     => static function (int $userId, \stdClass $args) use ($cacheFactory): array {
 				$service = $cacheFactory();
-				$items   = [];
+				$offset  = isset($args->offset) && is_int($args->offset) ? max(0, $args->offset) : 0;
+				$limit   = isset($args->limit) && is_int($args->limit)
+					? max(1, min(self::MAX_PAGE_ITEMS, $args->limit))
+					: self::MAX_PAGE_ITEMS;
+				$all   = $service->groups();
+				$total = count($all);
+				$page  = array_slice($all, $offset, $limit, true);
+				$items = [];
 
-				foreach ($service->groups() as $group => $count) {
-					$items[] = ['group' => $group, 'entries' => $count];
+				foreach ($page as $group => $count) {
+					$items[] = ['group' => (string) $group, 'entries' => $count];
 				}
 
 				return [
-					'driver' => $service->driver()->name(),
-					'groups' => $items,
+					'driver'  => $service->driver()->name(),
+					'groups'  => $items,
+					'total'   => $total,
+					'offset'  => $offset,
+					'limit'   => $limit,
+					'hasMore' => ($offset + count($items)) < $total,
 				];
 			},
 		]);
 
 		$registrar->register('cache-queue-status', [
 			'label'        => 'Get batch queue status',
-			'description'  => 'Inspect resumable batch queue depth counts (pending, leased, completed, dead, expiredLeases) without exposing job payloads.',
+			'description'  => 'Inspect resumable batch queue depth counts (pending, leased, completed, dead, expiredLeases), paginated up to 256 queues per page, without exposing job payloads.',
 			'category'     => 'system',
 			'input_schema' => [
 				'type'       => 'object',
 				'properties' => [
-					'queue' => ['type' => 'string', 'maxLength' => 64],
+					'queue'  => ['type' => 'string', 'maxLength' => 64],
+					'offset' => ['type' => 'integer', 'minimum' => 0],
+					'limit'  => ['type' => 'integer', 'minimum' => 1, 'maximum' => self::MAX_PAGE_ITEMS],
 				],
 				'additionalProperties' => false,
 			],
@@ -185,7 +210,7 @@ final class McpAbilities {
 				'properties' => [
 					'queues' => [
 						'type'     => 'array',
-						'maxItems' => 256,
+						'maxItems' => self::MAX_PAGE_ITEMS,
 						'items'    => [
 							'type'       => 'object',
 							'properties' => [
@@ -201,8 +226,12 @@ final class McpAbilities {
 							'additionalProperties' => false,
 						],
 					],
+					'total'   => ['type' => 'integer', 'minimum' => 0],
+					'offset'  => ['type' => 'integer', 'minimum' => 0],
+					'limit'   => ['type' => 'integer', 'minimum' => 1, 'maximum' => self::MAX_PAGE_ITEMS],
+					'hasMore' => ['type' => 'boolean'],
 				],
-				'required'             => ['queues'],
+				'required'             => ['queues', 'total', 'offset', 'limit', 'hasMore'],
 				'additionalProperties' => false,
 			],
 			'annotations' => self::ANNOTATIONS,
@@ -211,12 +240,18 @@ final class McpAbilities {
 				$queueFilter = isset($args->queue) && is_string($args->queue) && trim($args->queue) !== ''
 					? trim($args->queue)
 					: null;
-				$status      = $queueFactory()->status($queueFilter);
-				$queues      = [];
+				$offset = isset($args->offset) && is_int($args->offset) ? max(0, $args->offset) : 0;
+				$limit  = isset($args->limit) && is_int($args->limit)
+					? max(1, min(self::MAX_PAGE_ITEMS, $args->limit))
+					: self::MAX_PAGE_ITEMS;
+				$status = $queueFactory()->status($queueFilter);
+				$total  = count($status);
+				$page   = array_slice($status, $offset, $limit, true);
+				$queues = [];
 
-				foreach ($status as $name => $counts) {
+				foreach ($page as $name => $counts) {
 					$queues[] = [
-						'queue'         => $name,
+						'queue'         => (string) $name,
 						'pending'       => $counts['pending'],
 						'leased'        => $counts['leased'],
 						'completed'     => $counts['completed'],
@@ -226,7 +261,13 @@ final class McpAbilities {
 					];
 				}
 
-				return ['queues' => $queues];
+				return [
+					'queues'  => $queues,
+					'total'   => $total,
+					'offset'  => $offset,
+					'limit'   => $limit,
+					'hasMore' => ($offset + count($queues)) < $total,
+				];
 			},
 		]);
 	}

@@ -105,7 +105,7 @@ final class PagesRenderer {
 
 			foreach ($queues as $name => $counts) {
 				$html .= '<tr>'
-					. '<td>' . html_escape($name) . '</td>'
+					. '<td>' . html_escape((string) $name) . '</td>'
 					. '<td>' . $counts['pending'] . '</td>'
 					. '<td>' . $counts['leased'] . '</td>'
 					. '<td>' . $counts['completed'] . '</td>'

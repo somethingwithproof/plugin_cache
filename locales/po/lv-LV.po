@@ -359,7 +359,7 @@ msgstr "Rezervēti"
 
 #: lib/Ui/PagesRenderer.php
 msgid "Completed"
-msgstr "Pabeigšanas laiks"
+msgstr "Pabeigti"
 
 #: lib/Ui/PagesRenderer.php
 msgid "Dead-Letter"

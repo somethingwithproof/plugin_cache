@@ -359,7 +359,7 @@ msgstr "リース中"
 
 #: lib/Ui/PagesRenderer.php
 msgid "Completed"
-msgstr "完了日時"
+msgstr "完了数"
 
 #: lib/Ui/PagesRenderer.php
 msgid "Dead-Letter"

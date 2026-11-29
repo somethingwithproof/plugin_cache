@@ -359,7 +359,7 @@ msgstr "የተከራየ"
 
 #: lib/Ui/PagesRenderer.php
 msgid "Completed"
-msgstr "የተጠናቀቀበት"
+msgstr "የተጠናቀቀ"
 
 #: lib/Ui/PagesRenderer.php
 msgid "Dead-Letter"

@@ -359,7 +359,7 @@ msgstr "محجوز"
 
 #: lib/Ui/PagesRenderer.php
 msgid "Completed"
-msgstr "تاريخ الإكمال"
+msgstr "مكتملة"
 
 #: lib/Ui/PagesRenderer.php
 msgid "Dead-Letter"

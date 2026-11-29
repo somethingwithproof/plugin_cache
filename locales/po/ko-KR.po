@@ -359,7 +359,7 @@ msgstr "임대됨"
 
 #: lib/Ui/PagesRenderer.php
 msgid "Completed"
-msgstr "완료 일시"
+msgstr "완료됨"
 
 #: lib/Ui/PagesRenderer.php
 msgid "Dead-Letter"

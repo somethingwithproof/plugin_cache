@@ -448,11 +448,11 @@ function cache_config_arrays(): void {
 function cache_config_settings(): void {
 	global $tabs, $settings;
 
-	if (PHP_SAPI !== 'cli' && !api_plugin_user_realm_auth(\Somethingwithproof\Cache\Pages::ADMIN)) {
+	if (!cache_boot()) {
 		return;
 	}
 
-	if (!cache_boot()) {
+	if (PHP_SAPI !== 'cli' && !api_plugin_user_realm_auth(\Somethingwithproof\Cache\Pages::ADMIN)) {
 		return;
 	}
 
