@@ -226,6 +226,10 @@ function cache_save_settings(\Somethingwithproof\Cache\Settings $settings): bool
 		if (!$ok) {
 			return false;
 		}
+
+		if (function_exists('set_config_option')) {
+			set_config_option($name, $value);
+		}
 	}
 
 	cache_reset_runtime();
