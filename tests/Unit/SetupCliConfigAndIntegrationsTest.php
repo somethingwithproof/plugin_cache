@@ -55,7 +55,7 @@ final class SetupCliConfigAndIntegrationsTest extends TestCase {
 		$this->assertSame(1.0, $defaults->xfetchBeta);
 		$this->assertSame(1000, $defaults->memoryCapacity);
 		$this->assertSame([], ConfigSchema::validate($defaults->toConfigArray()));
-		$this->assertCount(3, ConfigSchema::stateTables());
+		$this->assertCount(4, ConfigSchema::stateTables());
 		$this->assertArrayHasKey('cache_driver', $defaults->toCactiSettingsMap());
 		$this->assertArrayHasKey('cache_xfetch_beta', Settings::form());
 
@@ -81,7 +81,7 @@ final class SetupCliConfigAndIntegrationsTest extends TestCase {
 		$this->assertCount(3, Pages::menu());
 		$this->assertCount(4, Pages::upgradeTriggers());
 		$this->assertCount(3, Pages::navigation());
-		$this->assertCount(3, Schema::tables());
+		$this->assertCount(4, Schema::tables());
 
 		$beforeLogs = count($GLOBALS['__cache_log']);
 		Log::info('i');

@@ -63,7 +63,23 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 				return false;
 			}
 
+			public function setRawIfLockHeld(
+				string $group,
+				string $key,
+				string $payload,
+				int $ttlSeconds,
+				string $lockKey,
+				string $token,
+				array $tags = [],
+			): bool {
+				return false;
+			}
+
 			public function delete(string $group, string $key): bool {
+				return false;
+			}
+
+			public function deleteIfMatches(string $group, string $key, string $expectedPayload): bool {
 				return false;
 			}
 
@@ -253,10 +269,10 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 		$this->assertFalse($badSel->ping());
 		fclose($pair2[1]);
 
-		// Unexpected RESP2 prefix byte and wrong-token releaseLock.
+		// Unexpected RESP2 prefix byte and wrong-token atomic releaseLock (EVAL returns :0).
 		$pair3 = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
 		$this->assertIsArray($pair3);
-		fwrite($pair3[1], "\$5\r\nother\r\n!bad\r\n");
+		fwrite($pair3[1], ":0\r\n!bad\r\n");
 		$proto = new RedisDriver('127.0.0.1', 6379, false, 0, 1.0, null, 'cacti:', static fn () => $pair3[0]);
 		$this->assertFalse($proto->releaseLock('lk', 'mine'));
 

@@ -61,8 +61,10 @@ final class DriversAndS3FifoTest extends TestCase {
 		$this->assertGreaterThan(0, $metrics['details']['evictions']);
 		$this->assertGreaterThanOrEqual(2, $metrics['details']['promotions']);
 
-		// Re-inserting a recently evicted scan key hits ghost queue G and admits directly into M.
-		$driver->setRaw('scan', 'onehit_70', '{"v":"reseen"}', 0);
+		// Re-inserting a recently evicted scan key (in ghost queue G) admits directly into M,
+		// while a newer scan key still within total capacity remains resident in S.
+		$this->assertSame('{"v":70}', $driver->getRaw('scan', 'onehit_70'));
+		$driver->setRaw('scan', 'onehit_55', '{"v":"reseen"}', 0);
 		$this->assertGreaterThanOrEqual(1, $driver->metrics()['details']['ghostHits']);
 
 		// Verify M second-chance eviction works when filling M completely.
@@ -216,14 +218,13 @@ final class DriversAndS3FifoTest extends TestCase {
 		// 7. MGET cacti:tag:t1 cacti:tag:t2 -> *2\r\n$1\r\n3\r\n$-1\r\n
 		// 8. INCR cacti:tag:t1 -> :4
 		// 9. SET cacti:lock:lk tok NX EX 15 -> +OK
-		// 10. GET cacti:lock:lk -> $3\r\ntok\r\n
-		// 11. DEL cacti:lock:lk -> :1
-		// 12. SCAN 0 MATCH cacti:e:* COUNT 200 -> *2\r\n$1\r\n0\r\n*2\r\n$13\r\ncacti:e:g1:k1\r\n$13\r\ncacti:e:g1:k2\r\n
-		// 13. SCAN 0 MATCH cacti:e:g1:* COUNT 200 -> *2\r\n$1\r\n0\r\n*1\r\n$13\r\ncacti:e:g1:k1\r\n
-		// 14. DEL cacti:e:g1:k1 -> :1
-		// 15. SCAN 0 MATCH cacti:e:* COUNT 200 -> *2\r\n$1\r\n0\r\n*0\r\n
-		// 16. PING -> +PONG (metrics)
-		// 17. DBSIZE -> :42 (metrics)
+		// 10. EVAL compare-and-delete cacti:lock:lk tok -> :1
+		// 11. SCAN 0 MATCH cacti:e:* COUNT 200 -> *2\r\n$1\r\n0\r\n*2\r\n$13\r\ncacti:e:g1:k1\r\n$13\r\ncacti:e:g1:k2\r\n
+		// 12. SCAN 0 MATCH cacti:e:g1:* COUNT 200 -> *2\r\n$1\r\n0\r\n*1\r\n$13\r\ncacti:e:g1:k1\r\n
+		// 13. DEL cacti:e:g1:k1 -> :1
+		// 14. SCAN 0 MATCH cacti:e:* COUNT 200 -> *2\r\n$1\r\n0\r\n*0\r\n
+		// 15. PING -> +PONG (metrics)
+		// 16. DBSIZE -> :42 (metrics)
 		$responses = "+OK\r\n"
 			. "+OK\r\n"
 			. "+PONG\r\n"
@@ -233,7 +234,6 @@ final class DriversAndS3FifoTest extends TestCase {
 			. "*2\r\n\$1\r\n3\r\n\$-1\r\n"
 			. ":4\r\n"
 			. "+OK\r\n"
-			. "\$3\r\ntok\r\n"
 			. ":1\r\n"
 			. "*2\r\n\$1\r\n0\r\n*2\r\n\$13\r\ncacti:e:g1:k1\r\n\$13\r\ncacti:e:g1:k2\r\n"
 			. "*2\r\n\$1\r\n0\r\n*1\r\n\$13\r\ncacti:e:g1:k1\r\n"
@@ -494,6 +494,13 @@ final class SqliteMariaDbCompatAdapter implements DbAdapter {
 				UNIQUE(queue_name, idempotency_key)
 			)'
 		);
+		$this->pdo->exec(
+			'CREATE TABLE plugin_cache_metrics (
+				metric_name TEXT PRIMARY KEY,
+				metric_value INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL
+			)'
+		);
 	}
 
 	/**
@@ -586,6 +593,22 @@ final class SqliteMariaDbCompatAdapter implements DbAdapter {
 			return str_replace('INSERT IGNORE INTO', 'INSERT OR IGNORE INTO', $sql);
 		}
 
+		if (str_contains($sql, 'INSERT INTO plugin_cache_entries') && str_contains($sql, 'FROM plugin_cache_entries AS lock_row') && str_contains($sql, 'ON DUPLICATE KEY UPDATE')) {
+			return 'INSERT INTO plugin_cache_entries (cache_id, cache_group, cache_key, payload_json, tags_json, created_at, expires_at, payload_bytes)
+				SELECT ?, ?, ?, ?, ?, ?, ?, ?
+				FROM plugin_cache_entries AS lock_row
+				WHERE lock_row.cache_id = ?
+				  AND lock_row.cache_group = ?
+				  AND lock_row.payload_json = ?
+				  AND lock_row.expires_at > ?
+				ON CONFLICT(cache_id) DO UPDATE SET
+				  payload_json = excluded.payload_json,
+				  tags_json = excluded.tags_json,
+				  created_at = excluded.created_at,
+				  expires_at = excluded.expires_at,
+				  payload_bytes = excluded.payload_bytes';
+		}
+
 		if (str_contains($sql, 'INSERT INTO plugin_cache_entries') && str_contains($sql, 'ON DUPLICATE KEY UPDATE')) {
 			return 'INSERT INTO plugin_cache_entries (cache_id, cache_group, cache_key, payload_json, tags_json, created_at, expires_at, payload_bytes)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -602,6 +625,14 @@ final class SqliteMariaDbCompatAdapter implements DbAdapter {
 				VALUES (?, 1, ?)
 				ON CONFLICT(tag) DO UPDATE SET
 				  invalidations = plugin_cache_tags.invalidations + 1,
+				  updated_at = excluded.updated_at';
+		}
+
+		if (str_contains($sql, 'INSERT INTO plugin_cache_metrics') && str_contains($sql, 'ON DUPLICATE KEY UPDATE')) {
+			return 'INSERT INTO plugin_cache_metrics (metric_name, metric_value, updated_at)
+				VALUES (?, ?, ?)
+				ON CONFLICT(metric_name) DO UPDATE SET
+				  metric_value = plugin_cache_metrics.metric_value + excluded.metric_value,
 				  updated_at = excluded.updated_at';
 		}
 

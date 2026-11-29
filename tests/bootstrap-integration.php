@@ -27,7 +27,70 @@ if ($cactiRoot === '' || !is_file($cactiRoot . '/include/cli_check.php')) {
 $previousCwd = getcwd();
 chdir($cactiRoot);
 
+/*
+ * PHPUnit 11.5 includes bootstrap scripts inside Application::loadBootstrapScript()
+ * (method scope) rather than global scope. Bind Cacti's core configuration and
+ * database identity variables to global scope before loading cli_check.php, and
+ * mirror any remaining newly introduced variables into $GLOBALS afterward.
+ */
+global $config,
+	$no_http_headers,
+	$cacti_version,
+	$cacti_session_name,
+	$url_path,
+	$database_type,
+	$database_default,
+	$database_hostname,
+	$database_username,
+	$database_password,
+	$database_port,
+	$database_retries,
+	$database_ssl,
+	$database_ssl_key,
+	$database_ssl_cert,
+	$database_ssl_ca,
+	$database_ssl_capath,
+	$database_ssl_verify_server_cert,
+	$database_persist,
+	$database_sessions,
+	$database_total_queries,
+	$rdatabase_type,
+	$rdatabase_default,
+	$rdatabase_hostname,
+	$rdatabase_username,
+	$rdatabase_password,
+	$rdatabase_port,
+	$rdatabase_retries,
+	$rdatabase_ssl,
+	$rdatabase_ssl_key,
+	$rdatabase_ssl_cert,
+	$rdatabase_ssl_ca,
+	$rdatabase_ssl_capath,
+	$rdatabase_ssl_verify_server_cert,
+	$cnn_id,
+	$db_conn,
+	$cacti_db_link,
+	$settings,
+	$menu,
+	$tabs,
+	$colors,
+	$messages,
+	$plugins,
+	$plugins_integrated,
+	$plugin_hooks,
+	$plugin_architecture,
+	$user_auth_realm_filenames;
+
+$preDefinedVars = array_keys(get_defined_vars());
+
 require_once $cactiRoot . '/include/cli_check.php';
+
+foreach (get_defined_vars() as $varName => $varValue) {
+	if ($varName !== 'preDefinedVars' && !in_array($varName, $preDefinedVars, true) && !array_key_exists($varName, $GLOBALS)) {
+		$GLOBALS[$varName] = $varValue;
+	}
+}
+
 require_once dirname(__DIR__) . '/setup.php';
 cache_boot();
 

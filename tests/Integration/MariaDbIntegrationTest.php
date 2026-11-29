@@ -55,10 +55,53 @@ final class MariaDbIntegrationTest extends TestCase {
 		$this->assertSame(['v' => 99], cacti_cache_get('computed:1', 'reports'));
 		$this->assertTrue(cacti_cache_delete('computed:1', 'reports'));
 
-		// Resumable batch queue on live MariaDB plugin_cache_queue.
+		// Case-sensitive identity isolation in MariaDB (utf8mb4_bin collations).
+		$this->assertTrue(cacti_cache_set('Foo', 'upper-val', 120, 'CaseGroup', ['Tag:Upper']));
+		$this->assertTrue(cacti_cache_set('foo', 'lower-val', 120, 'CaseGroup', ['tag:upper']));
+		$this->assertSame('upper-val', cacti_cache_get('Foo', 'CaseGroup'));
+		$this->assertSame('lower-val', cacti_cache_get('foo', 'CaseGroup'));
+		$this->assertSame(1, cacti_cache_invalidate_tags(['Tag:Upper']));
+		$this->assertNull(cacti_cache_get('Foo', 'CaseGroup'));
+		$this->assertSame('lower-val', cacti_cache_get('foo', 'CaseGroup'));
+
+		// Atomic lock-fenced write and snapshot-checked delete on live MariaDB.
+		$lockKey = \Somethingwithproof\Cache\Cache\CacheKeyValidator::entryId('CaseGroup', 'fenced');
+		$this->assertTrue($cache->driver()->acquireLock($lockKey, 'tok-live-1', 30));
+		$this->assertFalse($cache->driver()->setRawIfLockHeld('CaseGroup', 'fenced', '{"v":"stale"}', 60, $lockKey, 'tok-wrong'));
+		$this->assertTrue($cache->driver()->setRawIfLockHeld('CaseGroup', 'fenced', '{"v":"fresh"}', 60, $lockKey, 'tok-live-1'));
+		$this->assertFalse($cache->driver()->deleteIfMatches('CaseGroup', 'fenced', '{"v":"other"}'));
+		$this->assertTrue($cache->driver()->deleteIfMatches('CaseGroup', 'fenced', '{"v":"fresh"}'));
+		$this->assertTrue($cache->driver()->releaseLock($lockKey, 'tok-live-1'));
+
+		// Cross-process installation-wide telemetry counters persisted in plugin_cache_metrics.
+		$cache->flushMetrics();
+		$separateCache = new \Somethingwithproof\Cache\Cache\CacheService(
+			new \Somethingwithproof\Cache\Cache\MariaDbDriver(new \Somethingwithproof\Cache\Db\CactiDbAdapter(false))
+		);
+		$separateStats = $separateCache->stats();
+		$this->assertGreaterThanOrEqual(4, $separateStats['hits']);
+		$this->assertGreaterThanOrEqual(2, $separateStats['misses']);
+
+		// Resumable batch queue on live MariaDB plugin_cache_queue (including case-sensitive names/idempotency).
 		$id1 = $queue->enqueue('ci_fleet', ['batch' => 'nightly'], 'ci-idem-1', 2);
 		$id2 = $queue->enqueue('ci_fleet', ['batch' => 'nightly'], 'ci-idem-1', 2);
 		$this->assertSame($id1, $id2);
+
+		$idCaseUpper = $queue->enqueue('Sync', ['case' => 'upper'], 'Job-A', 2);
+		$idCaseLower = $queue->enqueue('Sync', ['case' => 'lower'], 'job-a', 2);
+		$idQueueLower = $queue->enqueue('sync', ['case' => 'lower-q'], 'Job-A', 2);
+		$this->assertNotSame($idCaseUpper, $idCaseLower);
+		$this->assertNotSame($idCaseUpper, $idQueueLower);
+		$claimedLowerQ = $queue->claim('sync', 30);
+		$this->assertNotNull($claimedLowerQ);
+		$this->assertSame($idQueueLower, $claimedLowerQ->id);
+		$this->assertTrue($queue->complete($claimedLowerQ->id, $claimedLowerQ->leaseToken));
+		$claimedUpper1 = $queue->claim('Sync', 30);
+		$claimedUpper2 = $queue->claim('Sync', 30);
+		$this->assertNotNull($claimedUpper1);
+		$this->assertNotNull($claimedUpper2);
+		$this->assertTrue($queue->complete($claimedUpper1->id, $claimedUpper1->leaseToken));
+		$this->assertTrue($queue->complete($claimedUpper2->id, $claimedUpper2->leaseToken));
 
 		$item = $queue->claim('ci_fleet', 30);
 		$this->assertInstanceOf(QueueItem::class, $item);

@@ -43,6 +43,8 @@ final class SecurityBoundaryTest extends TestCase {
 			$root . '/cache_operator.php',
 			$root . '/cache_admin.php',
 			$root . '/cli/cache.php',
+			$root . '/include/autoload.php',
+			$root . '/scripts/ss_cache_stats.php',
 		];
 
 		$iterator = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($root . '/lib'));
@@ -247,5 +249,22 @@ final class SecurityBoundaryTest extends TestCase {
 		$this->assertStringNotContainsString('<script>alert(1)</script>', $html);
 		$this->assertStringNotContainsString('<img src=x onerror=alert(1)>', $html);
 		$this->assertStringContainsString('&lt;script&gt;alert(1)&lt;/script&gt;', $html);
+	}
+
+	public function testRunBatchPersistsOnlyAllowlistedErrorCodesNotRawExceptionMessages(): void {
+		$queue = new QueueService(new MemoryQueueStorage(), 30, 1, 65536, 10);
+		$id    = $queue->enqueue('secrets_q', ['job' => 'sync'], null, 1);
+
+		$summary = $queue->runBatch('secrets_q', static function (QueueItem $item): array {
+			throw new \RuntimeException('PDO failed for mysql://admin:SuperSecretToken99@db.internal/cacti');
+		}, 5, 10);
+
+		$this->assertSame(1, $summary['deadLettered']);
+		$dead = $queue->find($id);
+		$this->assertNotNull($dead);
+		$this->assertSame(QueueItem::STATUS_DEAD, $dead->status);
+		$this->assertSame('RUNTIME_ERROR', $dead->lastError);
+		$this->assertStringNotContainsString('SuperSecretToken99', $dead->lastError);
+		$this->assertSame('RUNTIME_ERROR', $dead->toArray(false)['lastError']);
 	}
 }

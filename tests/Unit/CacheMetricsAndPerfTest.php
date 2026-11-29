@@ -148,8 +148,10 @@ final class CacheMetricsAndPerfTest extends TestCase {
 	 * @return void
 	 */
 	public function testScriptServerEntryPointFunctionAndNoSecrets(): void {
+		$beforeErrorReporting    = error_reporting();
 		$called_by_script_server = true;
 		require_once dirname(__DIR__, 2) . '/scripts/ss_cache_stats.php';
+		$this->assertSame($beforeErrorReporting, error_reporting());
 		$this->assertTrue(function_exists('ss_cache_stats'));
 
 		$cache = new CacheService(new MemoryDriver(50));
