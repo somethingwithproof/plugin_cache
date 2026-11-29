@@ -275,7 +275,7 @@ final class MemoryQueueStorage implements QueueStorage {
 		$this->rows[$itemId]['attempts']     = max(0, $row['attempts'] - 1);
 		$this->rows[$itemId]['updated_at']   = $now;
 
-		unset($this->leasedByQueue[$row['queue_name']][$itemId]);
+		$this->removeLease($row['queue_name'], $itemId);
 		$this->pushPending($row['queue_name'], $availableAt, $itemId);
 
 		return true;
@@ -306,7 +306,7 @@ final class MemoryQueueStorage implements QueueStorage {
 		$this->rows[$itemId]['last_error']  = '';
 		$this->rows[$itemId]['updated_at']  = $now;
 
-		unset($this->leasedByQueue[$row['queue_name']][$itemId]);
+		$this->removeLease($row['queue_name'], $itemId);
 
 		return true;
 	}
@@ -338,7 +338,6 @@ final class MemoryQueueStorage implements QueueStorage {
 			return '';
 		}
 
-		unset($this->leasedByQueue[$row['queue_name']][$itemId]);
 		$truncated = substr($error, 0, 512);
 
 		if ($row['attempts'] >= $row['max_attempts']) {
@@ -347,6 +346,7 @@ final class MemoryQueueStorage implements QueueStorage {
 			$this->rows[$itemId]['lease_token'] = '';
 			$this->rows[$itemId]['last_error']  = $truncated;
 			$this->rows[$itemId]['updated_at']  = $now;
+			$this->removeLease($row['queue_name'], $itemId);
 
 			return QueueItem::STATUS_DEAD;
 		}
@@ -361,6 +361,7 @@ final class MemoryQueueStorage implements QueueStorage {
 		$this->rows[$itemId]['available_at'] = $availableAt;
 		$this->rows[$itemId]['last_error']   = $truncated;
 		$this->rows[$itemId]['updated_at']   = $now;
+		$this->removeLease($row['queue_name'], $itemId);
 
 		$this->pushPending($row['queue_name'], $availableAt, $itemId);
 
@@ -382,7 +383,7 @@ final class MemoryQueueStorage implements QueueStorage {
 		$reclaimed = 0;
 
 		foreach (array_keys($this->leasedByQueue) as $queue) {
-			$reclaimed += $this->reclaimQueueLeases($queue, $now);
+			$reclaimed += $this->reclaimQueueLeases((string) $queue, $now);
 		}
 
 		return $reclaimed;
@@ -570,7 +571,7 @@ final class MemoryQueueStorage implements QueueStorage {
 
 		foreach (array_keys($this->leasedByQueue[$queueName]) as $id) {
 			if (!isset($this->rows[$id])) {
-				unset($this->leasedByQueue[$queueName][$id]);
+				$this->removeLease($queueName, $id);
 
 				continue;
 			}
@@ -581,7 +582,6 @@ final class MemoryQueueStorage implements QueueStorage {
 				continue;
 			}
 
-			unset($this->leasedByQueue[$queueName][$id]);
 			$this->rows[$id]['lease_until'] = 0;
 			$this->rows[$id]['lease_token'] = '';
 			$this->rows[$id]['updated_at']  = $now;
@@ -595,10 +595,26 @@ final class MemoryQueueStorage implements QueueStorage {
 				$this->pushPending($queueName, $now, $id);
 			}
 
+			$this->removeLease($queueName, $id);
 			$reclaimed++;
 		}
 
 		return $reclaimed;
+	}
+
+	/**
+	 * Remove an active lease entry and drop its outer queue bucket when empty.
+	 *
+	 * @param string $queueName Queue name.
+	 * @param int $itemId Queue row ID.
+	 * @return void
+	 */
+	private function removeLease(string $queueName, int $itemId): void {
+		unset($this->leasedByQueue[$queueName][$itemId]);
+
+		if (isset($this->leasedByQueue[$queueName]) && $this->leasedByQueue[$queueName] === []) {
+			unset($this->leasedByQueue[$queueName]);
+		}
 	}
 
 	/**
@@ -651,6 +667,8 @@ final class MemoryQueueStorage implements QueueStorage {
 		$last = array_pop($heap);
 
 		if ($last === null || $heap === []) {
+			unset($heap, $this->pendingHeaps[$queueName]);
+
 			return;
 		}
 

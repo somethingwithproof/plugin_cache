@@ -118,6 +118,8 @@ state:
       description: Monotonic cache tag invalidation counters.
     plugin_cache_queue:
       description: Active, leased, completed, and dead-letter resumable batch queue items.
+    plugin_cache_metrics:
+      description: Installation-wide aggregated cache telemetry counters.
   ephemeralMetrics:
     - hits
     - misses

@@ -160,6 +160,7 @@ final class ConfigSchema {
 			'plugin_cache_entries',
 			'plugin_cache_tags',
 			'plugin_cache_queue',
+			'plugin_cache_metrics',
 		];
 	}
 

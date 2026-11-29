@@ -28,7 +28,7 @@ final class Schema {
 	/**
 	 * Current database schema version.
 	 */
-	public const VERSION = 1;
+	public const VERSION = 2;
 
 	/**
 	 * Cacti plugin hooks registered by plugin_cache.
@@ -112,6 +112,12 @@ final class Schema {
 
 				return false;
 			}
+		}
+
+		if (!$this->enforceBinaryCollations()) {
+			Log::error(sprintf('Unable to apply case-sensitive binary collations; schema left at version %d', $from));
+
+			return false;
 		}
 
 		db_execute_prepared(
@@ -255,6 +261,65 @@ final class Schema {
 	}
 
 	/**
+	 * Ensure case-sensitive binary collation (utf8mb4_bin) on identity and payload columns
+	 * across fresh installs and upgrades from schema v1 so case-variant keys, groups,
+	 * tags, queue names, and idempotency keys never collide under *_ci collations.
+	 *
+	 * @return bool True when all columns have utf8mb4_bin collation after migration.
+	 */
+	private function enforceBinaryCollations(): bool {
+		$specs = [
+			'plugin_cache_entries' => [
+				'cache_id'     => "CHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT ''",
+				'cache_group'  => "VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'default'",
+				'cache_key'    => "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT ''",
+				'payload_json' => 'MEDIUMTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL',
+			],
+			'plugin_cache_tags' => [
+				'tag' => "VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT ''",
+			],
+			'plugin_cache_queue' => [
+				'queue_name'      => "VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'default'",
+				'lease_token'     => "CHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT ''",
+				'idempotency_key' => 'VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL DEFAULT NULL',
+			],
+			'plugin_cache_metrics' => [
+				'metric_name' => "VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT ''",
+			],
+		];
+
+		foreach ($specs as $table => $columns) {
+			foreach ($columns as $column => $ddl) {
+				/** @var mixed $collation */
+				$collation = db_fetch_cell_prepared(
+					'SELECT COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?',
+					[$table, $column],
+					'',
+					true,
+					$this->connection
+				);
+
+				if (is_string($collation) && strtolower($collation) === 'utf8mb4_bin') {
+					continue;
+				}
+
+				$ok = db_execute_prepared(
+					sprintf('ALTER TABLE `%s` MODIFY COLUMN `%s` %s', $table, $column, $ddl),
+					[],
+					true,
+					$this->connection
+				);
+
+				if (!$ok) {
+					return false;
+				}
+			}
+		}
+
+		return true;
+	}
+
+	/**
 	 * Return Cacti api_plugin_db_table_create() definitions for all plugin_cache State tables.
 	 *
 	 * @return array<string, array<string, mixed>>
@@ -281,6 +346,8 @@ final class Schema {
 					['name' => 'idx_expires_at', 'columns' => 'expires_at'],
 				],
 				'type'    => 'InnoDB',
+				'charset' => 'utf8mb4',
+				'collate' => 'utf8mb4_bin',
 				'comment' => 'Object cache and transient JSON entries (State, never exported)',
 			],
 			'plugin_cache_tags' => [
@@ -294,6 +361,8 @@ final class Schema {
 					['name' => 'idx_updated_at', 'columns' => 'updated_at'],
 				],
 				'type'    => 'InnoDB',
+				'charset' => 'utf8mb4',
+				'collate' => 'utf8mb4_bin',
 				'comment' => 'Monotonic Drupal-style cache tag invalidation counters',
 			],
 			'plugin_cache_queue' => [
@@ -322,7 +391,21 @@ final class Schema {
 					['name' => 'idx_status_lease', 'columns' => ['status', 'lease_until']],
 				],
 				'type'    => 'InnoDB',
+				'charset' => 'utf8mb4',
+				'collate' => 'utf8mb4_bin',
 				'comment' => 'Resumable batch queue items with leases, backoff, and cursors',
+			],
+			'plugin_cache_metrics' => [
+				'columns' => [
+					['name' => 'metric_name', 'type' => 'varchar(64)', 'NULL' => false, 'default' => ''],
+					['name' => 'metric_value', 'type' => 'bigint(20)', 'unsigned' => true, 'NULL' => false, 'default' => '0'],
+					['name' => 'updated_at', 'type' => 'int(10)', 'unsigned' => true, 'NULL' => false, 'default' => '0'],
+				],
+				'primary' => 'metric_name',
+				'type'    => 'InnoDB',
+				'charset' => 'utf8mb4',
+				'collate' => 'utf8mb4_bin',
+				'comment' => 'Installation-wide aggregated cache telemetry counters (State, never exported)',
 			],
 		];
 	}

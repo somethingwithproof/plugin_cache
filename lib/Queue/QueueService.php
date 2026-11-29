@@ -385,7 +385,7 @@ final class QueueService {
 				$this->storage->complete($item->id, $item->leaseToken, $this->now());
 				$completed++;
 			} catch (\Throwable $error) {
-				$outcome = $this->fail($item->id, $item->leaseToken, $error->getMessage());
+				$outcome = $this->fail($item->id, $item->leaseToken, self::publicErrorSummary($error));
 
 				if ($outcome === QueueItem::STATUS_DEAD) {
 					$deadLettered++;
@@ -417,6 +417,47 @@ final class QueueService {
 		$token = bin2hex(random_bytes(16));
 
 		return $this->storage->claim($validQueue, $token, $leaseSeconds, $now);
+	}
+
+	/**
+	 * Map a handler Throwable to an allowlisted public error code so raw exception
+	 * messages (which may contain credentials, tokens, or internal paths) are never
+	 * persisted in last_error or exposed through UI/API views.
+	 *
+	 * @param \Throwable $error Uncaught worker handler failure.
+	 * @return string Allowlisted public error code.
+	 */
+	private static function publicErrorSummary(\Throwable $error): string {
+		if ($error instanceof CacheException) {
+			return 'CACHE_ERROR';
+		}
+
+		if ($error instanceof \InvalidArgumentException) {
+			return 'INVALID_ARGUMENT';
+		}
+
+		if (
+			$error instanceof \DomainException
+			|| $error instanceof \RangeException
+			|| $error instanceof \OutOfBoundsException
+			|| $error instanceof \OutOfRangeException
+		) {
+			return 'DOMAIN_ERROR';
+		}
+
+		if ($error instanceof \RuntimeException) {
+			return 'RUNTIME_ERROR';
+		}
+
+		if ($error instanceof \LogicException) {
+			return 'LOGIC_ERROR';
+		}
+
+		if ($error instanceof \Error) {
+			return 'INTERNAL_ERROR';
+		}
+
+		return 'HANDLER_EXCEPTION';
 	}
 
 	/**

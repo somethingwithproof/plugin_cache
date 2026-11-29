@@ -329,12 +329,13 @@ final class MariaDbQueueStorage implements QueueStorage {
 	 * @param string|null $queueName Optional queue filter.
 	 * @param int $now Current Unix timestamp.
 	 * @return int
+	 * @throws CacheException When the reclaim UPDATE statement fails.
 	 */
 	public function reclaimExpiredLeases(?string $queueName, int $now): int {
 		$expiredError = 'Lease expired after reaching max attempts';
 
 		if ($queueName !== null) {
-			$this->db->execute(
+			$ok = $this->db->execute(
 				'UPDATE plugin_cache_queue
 				 SET status = CASE WHEN attempts >= max_attempts THEN ? ELSE ? END,
 				     lease_until = 0,
@@ -356,10 +357,14 @@ final class MariaDbQueueStorage implements QueueStorage {
 				]
 			);
 
+			if (!$ok) {
+				throw new CacheException(sprintf('Failed to reclaim expired leases for queue "%s" in MariaDB.', $queueName));
+			}
+
 			return $this->db->affectedRows();
 		}
 
-		$this->db->execute(
+		$ok = $this->db->execute(
 			'UPDATE plugin_cache_queue
 			 SET status = CASE WHEN attempts >= max_attempts THEN ? ELSE ? END,
 			     lease_until = 0,
@@ -379,6 +384,10 @@ final class MariaDbQueueStorage implements QueueStorage {
 				$now,
 			]
 		);
+
+		if (!$ok) {
+			throw new CacheException('Failed to reclaim expired queue leases in MariaDB.');
+		}
 
 		return $this->db->affectedRows();
 	}
