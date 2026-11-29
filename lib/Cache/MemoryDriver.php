@@ -200,11 +200,11 @@ final class MemoryDriver implements CacheDriver {
 		if ($inGhost) {
 			unset($this->ghostQueue[$id]);
 			$this->ghostHits++;
-			$this->ensureCapacityForInsert(true);
+			$this->ensureCapacityForInsert();
 			$this->mainQueue[$id] = true;
 			$queue                = 'M';
 		} else {
-			$this->ensureCapacityForInsert(false);
+			$this->ensureCapacityForInsert();
 			$this->smallQueue[$id] = true;
 			$queue                 = 'S';
 		}
@@ -510,22 +510,14 @@ final class MemoryDriver implements CacheDriver {
 	 * Ensure space is available for a new admission according to S3-FIFO capacity rules.
 	 *
 	 * Entries are never evicted while total resident occupancy is below capacity; once
-	 * full, the small-queue budget selects whether to evict from S or M.
+	 * full, the small-queue budget selects whether to evict from S or M for both fresh
+	 * and ghost admissions.
 	 *
-	 * @param bool $admitToMain True when the key hit ghost queue G and enters M directly.
 	 * @return void
 	 */
-	private function ensureCapacityForInsert(bool $admitToMain): void {
+	private function ensureCapacityForInsert(): void {
 		while (count($this->entries) >= $this->capacity) {
-			if ($admitToMain) {
-				if (count($this->mainQueue) > 0) {
-					$this->evictMain();
-				} elseif (count($this->smallQueue) > 0) {
-					$this->evictSmall();
-				} else {
-					break;
-				}
-			} elseif (count($this->smallQueue) >= $this->smallCapacity) {
+			if (count($this->smallQueue) >= $this->smallCapacity) {
 				$this->evictSmall();
 			} elseif (count($this->mainQueue) > 0) {
 				$this->evictMain();

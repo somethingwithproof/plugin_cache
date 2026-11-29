@@ -120,12 +120,18 @@ final class Schema {
 			return false;
 		}
 
-		db_execute_prepared(
+		$saved = db_execute_prepared(
 			'REPLACE INTO settings (name, value) VALUES (?, ?)',
 			[self::SETTING, (string) self::VERSION],
 			true,
 			$this->connection
 		);
+
+		if (!$saved) {
+			Log::error(sprintf('Unable to persist schema version %d; schema left at version %d', self::VERSION, $from));
+
+			return false;
+		}
 
 		if ($from !== self::VERSION) {
 			Log::info(sprintf('Schema migrated from version %d to %d', $from, self::VERSION));

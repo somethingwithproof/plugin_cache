@@ -124,46 +124,53 @@ final class ReviewRegressionTest extends TestCase {
 	}
 
 	public function testMariaDbIncrementTagsPropagatesExecuteFailureAndServiceDoesNotCountFailedTags(): void {
-		$failOnSecond = new class () implements DbAdapter {
-			private int $calls = 0;
+		$sqlite       = new SqliteMariaDbCompatAdapter();
+		$failOnTagSql = new class ($sqlite) implements DbAdapter {
+			public function __construct(private readonly SqliteMariaDbCompatAdapter $inner) {
+			}
 
 			public function execute(string $sql, array $params = []): bool {
-				$this->calls++;
+				if (str_contains($sql, 'INSERT INTO plugin_cache_tags')) {
+					return false;
+				}
 
-				return $this->calls === 1;
+				return $this->inner->execute($sql, $params);
 			}
 
 			public function fetchCell(string $sql, array $params = []): mixed {
-				return 0;
+				return $this->inner->fetchCell($sql, $params);
 			}
 
 			public function fetchRow(string $sql, array $params = []): ?array {
-				return null;
+				return $this->inner->fetchRow($sql, $params);
 			}
 
 			public function fetchAssoc(string $sql, array $params = []): array {
-				return [];
+				return $this->inner->fetchAssoc($sql, $params);
 			}
 
 			public function lastInsertId(): int {
-				return 0;
+				return $this->inner->lastInsertId();
 			}
 
 			public function affectedRows(): int {
-				return 0;
+				return $this->inner->affectedRows();
 			}
 		};
 
-		$service = new CacheService(new MariaDbDriver($failOnSecond));
+		$service = new CacheService(new MariaDbDriver($failOnTagSql));
 
 		try {
 			$service->invalidateTags(['device:1', 'device:99']);
-			$this->fail('Expected CacheException when second tag increment fails.');
+			$this->fail('Expected CacheException when atomic multi-row tag increment fails.');
 		} catch (CacheException $error) {
-			$this->assertStringContainsString('device:99', $error->getMessage());
+			$this->assertStringContainsString('atomically increment cache tags', $error->getMessage());
 		}
 
+		// Telemetry reads/writes use the real SQLite table, so any accidental counter increment would be visible here.
 		$this->assertSame(0, $service->stats()['tagInvalidations']);
+		// Verify neither tag was partially incremented.
+		$this->assertSame(['device:1' => 0, 'device:99' => 0], $service->driver()->getTagChecksums(['device:1', 'device:99']));
 
 		// Disabled APCu driver returns 0 for tags; CacheService must count 0 invalidated tags.
 		$disabledStore          = new InMemoryApcuStore();
@@ -568,13 +575,35 @@ final class ReviewRegressionTest extends TestCase {
 		$this->assertFalse($driver->deleteIfMatches('g', 'k1', '{"v":"stale"}'));
 		$this->assertSame(1, $driver->flushAll());
 
-		$wire = (string) stream_get_contents($server);
-		$this->assertStringContainsString("EVAL\r\n", $wire);
-		// Escaped glob pattern cache\[1\]:e:* sent to SCAN MATCH.
-		$this->assertStringContainsString("cache\\[1\\]:e:*\r\n", $wire);
-		// Only literal-prefix key deleted; non-matching cache1:e:g:k2 must NOT appear in DEL command!
-		$this->assertStringContainsString("DEL\r\n\$15\r\ncache[1]:e:g:k1\r\n", $wire);
-		$this->assertStringNotContainsString('cache1:e:g:k2', $wire);
+		$wire     = (string) stream_get_contents($server);
+		$commands = $this->parseRespCommands($wire);
+
+		// Command 0: releaseLock emits atomic EVAL with KEYS[1]=lock key, ARGV[1]=token.
+		$this->assertSame('EVAL', $commands[0][0]);
+		$this->assertSame('1', $commands[0][2]);
+		$this->assertSame('cache[1]:lock:lk', $commands[0][3]);
+		$this->assertSame('tok1', $commands[0][4]);
+
+		// Command 1: setRawIfLockHeld emits atomic EVAL with KEYS[1]=lock key, KEYS[2]=entry key, ARGV[1]=token, ARGV[2]=payload, ARGV[3]=ttl.
+		$this->assertSame('EVAL', $commands[1][0]);
+		$this->assertSame('2', $commands[1][2]);
+		$this->assertSame('cache[1]:lock:lk', $commands[1][3]);
+		$this->assertSame('cache[1]:e:g:k1', $commands[1][4]);
+		$this->assertSame('tok1', $commands[1][5]);
+		$this->assertSame('{"v":1}', $commands[1][6]);
+		$this->assertSame('60', $commands[1][7]);
+
+		// Command 2: deleteIfMatches emits atomic EVAL with KEYS[1]=entry key, ARGV[1]=expected payload.
+		$this->assertSame('EVAL', $commands[2][0]);
+		$this->assertSame('1', $commands[2][2]);
+		$this->assertSame('cache[1]:e:g:k1', $commands[2][3]);
+		$this->assertSame('{"v":"stale"}', $commands[2][4]);
+
+		// Command 3: SCAN uses escaped glob pattern cache\[1\]:e:*.
+		$this->assertSame(['SCAN', '0', 'MATCH', 'cache\\[1\\]:e:*', 'COUNT', '200'], $commands[3]);
+
+		// Command 4: DEL only deletes literal-prefix key, never spoofed cache1:e:g:k2.
+		$this->assertSame(['DEL', 'cache[1]:e:g:k1'], $commands[4]);
 
 		$driver->disconnect();
 		fclose($server);
@@ -761,12 +790,12 @@ final class ReviewRegressionTest extends TestCase {
 		$this->assertSame(1, $apcuReader->stats()['hits']);
 		$this->assertSame(1, $apcuReader->stats()['writes']);
 
-		// 3. Redis cross-process counter write/read (HINCRBY + HGETALL).
+		// 3. Redis cross-process counter write/read (atomic EVAL + HGETALL).
 		$pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
 		$this->assertIsArray($pair);
-		fwrite($pair[1], ":3\r\n*4\r\n\$4\r\nhits\r\n\$1\r\n3\r\n\$6\r\nmisses\r\n\$1\r\n1\r\n");
+		fwrite($pair[1], ":1\r\n*4\r\n\$4\r\nhits\r\n\$1\r\n3\r\n\$6\r\nmisses\r\n\$1\r\n1\r\n");
 		$redisDriver = new RedisDriver('127.0.0.1', 6379, false, 0, 1.0, null, 'cacti:', static fn () => $pair[0]);
-		$redisDriver->recordCounters(['hits' => 3]);
+		$redisDriver->recordCounters(['hits' => 3, 'misses' => 1]);
 		$this->assertSame(['hits' => 3, 'misses' => 1], $redisDriver->readCounters());
 		$redisDriver->disconnect();
 		fclose($pair[1]);
@@ -888,6 +917,38 @@ final class ReviewRegressionTest extends TestCase {
 		$this->assertFalse($mdb->deleteIfMatches('g', 'k', '{"v":"other"}'));
 		$this->assertTrue($mdb->deleteIfMatches('g', 'k', '{"v":"ok"}'));
 
+		// Expired unreclaimed lock row must reject setRawIfLockHeld even with matching token.
+		$now += 15;
+		$this->assertFalse($mdb->setRawIfLockHeld('g', 'k', '{"v":"after-expiry"}', 60, 'lk', 'tok1'));
+		$this->assertNull($mdb->getRaw('g', 'k'));
+
+		// Numeric cache tags ('42' and '042') survive decodeEnvelope() and invalidate independently even with TTL 0.
+		$tagCache = new CacheService(new MemoryDriver(50));
+		$this->assertTrue($tagCache->set('num_a', 'val-42', 0, 'default', ['42']));
+		$this->assertTrue($tagCache->set('num_b', 'val-042', 0, 'default', ['042']));
+		$this->assertSame('val-42', $tagCache->get('num_a'));
+		$this->assertSame('val-042', $tagCache->get('num_b'));
+		$this->assertSame(1, $tagCache->invalidateTags(['42']));
+		$this->assertNull($tagCache->get('num_a'));
+		$this->assertSame('val-042', $tagCache->get('num_b'));
+
+		// Heartbeat at or after lease expiry must be rejected on both MemoryQueueStorage and MariaDbQueueStorage.
+		foreach ([new MemoryQueueStorage(), new MariaDbQueueStorage(new SqliteMariaDbCompatAdapter())] as $storage) {
+			$qNow = 1700000000;
+			$q    = new QueueService($storage, 10, 1, 65536, 5, static function () use (&$qNow): int {
+				return $qNow;
+			});
+			$itemId = $q->enqueue('exp_hb', ['x' => 1], null, 1);
+			$leased = $q->claim('exp_hb', 10);
+			$this->assertNotNull($leased);
+			$qNow += 10; // Exactly at lease_until
+			$this->assertFalse($q->heartbeat($itemId, $leased->leaseToken, 30, ['step' => 2]));
+			$this->assertSame(1, $q->reclaimExpiredLeases('exp_hb'));
+			$deadItem = $q->find($itemId);
+			$this->assertNotNull($deadItem);
+			$this->assertSame(QueueItem::STATUS_DEAD, $deadItem->status);
+		}
+
 		$store = new InMemoryApcuStore();
 		$apcu  = new ApcuDriver('f:', $store);
 		$this->assertTrue($apcu->acquireLock('lk', 'tok1', 10));
@@ -918,5 +979,40 @@ final class ReviewRegressionTest extends TestCase {
 			$this->assertNotNull($dead);
 			$this->assertSame($expectedCode, $dead->lastError);
 		}
+	}
+
+	/**
+	 * Parse concatenated RESP2 multibulk command frames captured from a test socket.
+	 *
+	 * @param string $wire Raw RESP2 bytes written by RedisDriver.
+	 * @return list<list<string>>
+	 */
+	private function parseRespCommands(string $wire): array {
+		$commands = [];
+		$offset   = 0;
+		$len      = strlen($wire);
+
+		while ($offset < $len) {
+			$this->assertSame('*', $wire[$offset]);
+			$eol   = strpos($wire, "\r\n", $offset);
+			$this->assertIsInt($eol);
+			$count  = (int) substr($wire, $offset + 1, $eol - $offset - 1);
+			$offset = $eol + 2;
+			$args   = [];
+
+			for ($i = 0; $i < $count; $i++) {
+				$this->assertSame('$', $wire[$offset]);
+				$lenEol = strpos($wire, "\r\n", $offset);
+				$this->assertIsInt($lenEol);
+				$argLen = (int) substr($wire, $offset + 1, $lenEol - $offset - 1);
+				$offset = $lenEol + 2;
+				$args[] = substr($wire, $offset, $argLen);
+				$offset += $argLen + 2;
+			}
+
+			$commands[] = $args;
+		}
+
+		return $commands;
 	}
 }

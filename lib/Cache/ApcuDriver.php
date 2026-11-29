@@ -26,6 +26,11 @@ namespace Somethingwithproof\Cache\Cache;
  *
  * Uses generation counters for flushGroup() and flushAll() so flushing this
  * plugin's namespace never evicts unrelated PHP applications sharing APCu.
+ *
+ * Scope note: APCu memory and counters are shared only within a single PHP SAPI
+ * shared-memory segment (e.g. one PHP-FPM pool); independent CLI or script-server
+ * processes do not share a web SAPI's APCu segment. Use MariaDB or Redis when
+ * installation-wide cross-process metrics or strict distributed lock fencing are required.
  */
 final class ApcuDriver implements CacheDriver, SharedCounterDriver {
 	/**
@@ -374,6 +379,7 @@ final class ApcuDriver implements CacheDriver, SharedCounterDriver {
 			'bytes'   => $bytes,
 			'details' => [
 				'prefix'           => $this->prefix,
+				'counterScope'     => 'apcu-segment',
 				'globalGeneration' => $this->globalGeneration(),
 				'trackedGroups'    => count($this->groupCounts()),
 			],

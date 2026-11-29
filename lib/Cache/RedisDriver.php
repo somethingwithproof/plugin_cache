@@ -45,6 +45,16 @@ final class RedisDriver implements CacheDriver, SharedCounterDriver {
 	private const SET_IF_LOCK_HELD_LUA = 'if redis.call("GET", KEYS[1]) == ARGV[1] then if tonumber(ARGV[3]) > 0 then redis.call("SET", KEYS[2], ARGV[2], "EX", ARGV[3]) else redis.call("SET", KEYS[2], ARGV[2]) end return 1 end return 0';
 
 	/**
+	 * Server-side Lua script for atomic multi-tag invalidation (validates every counter before mutating).
+	 */
+	private const INCREMENT_TAGS_LUA = 'for i=1,#KEYS do local v = redis.call("GET", KEYS[i]); if v and not string.match(v, "^-?%d+$") then return redis.error_reply("ERR non-integer tag counter") end end local out = {}; for i=1,#KEYS do out[i] = redis.call("INCR", KEYS[i]) end return out';
+
+	/**
+	 * Server-side Lua script for atomic multi-field telemetry counter increments.
+	 */
+	private const INCREMENT_COUNTERS_LUA = 'for i=1,#ARGV,2 do redis.call("HINCRBY", KEYS[1], ARGV[i], tonumber(ARGV[i+1])) end return 1';
+
+	/**
 	 * Active stream socket resource or null when disconnected.
 	 *
 	 * @var resource|null
@@ -284,17 +294,34 @@ final class RedisDriver implements CacheDriver, SharedCounterDriver {
 	}
 
 	/**
-	 * Atomically increment invalidation counters for each cache tag using INCR.
+	 * Atomically validate and increment invalidation counters across the entire tag set
+	 * using a single server-side Lua script so readers never observe partial invalidation.
 	 *
 	 * @param list<string> $tags Validated cache tags.
 	 * @return array<string, int>
-	 * @throws CacheException When Redis returns a non-integer reply for INCR.
+	 * @throws CacheException When Redis rejects the atomic tag increment.
 	 */
 	public function incrementTags(array $tags): array {
-		$result = [];
+		if ($tags === []) {
+			return [];
+		}
+
+		$args = ['EVAL', self::INCREMENT_TAGS_LUA, (string) count($tags)];
 
 		foreach ($tags as $tag) {
-			$val = $this->command(['INCR', $this->tagKey($tag)]);
+			$args[] = $this->tagKey($tag);
+		}
+
+		$response = $this->command($args);
+
+		if (!is_array($response) || count($response) !== count($tags)) {
+			throw new CacheException('Failed to atomically increment cache tags in Redis.');
+		}
+
+		$result = [];
+
+		foreach ($tags as $index => $tag) {
+			$val = $response[$index] ?? null;
 
 			if (!is_int($val)) {
 				throw new CacheException(sprintf('Failed to increment cache tag "%s" in Redis.', $tag));
@@ -427,21 +454,30 @@ final class RedisDriver implements CacheDriver, SharedCounterDriver {
 	}
 
 	/**
-	 * Atomically increment shared installation-wide telemetry counters in a Redis hash.
+	 * Atomically increment all positive telemetry counter deltas in a single Redis Lua call.
 	 *
 	 * @param array<string, int> $deltas Map of counter name to positive delta.
 	 * @return void
 	 */
 	public function recordCounters(array $deltas): void {
-		$key = $this->metricsKey();
+		$args = ['EVAL', self::INCREMENT_COUNTERS_LUA, '1', $this->metricsKey()];
+		$has  = false;
 
 		foreach ($deltas as $name => $delta) {
 			if ($delta <= 0) {
 				continue;
 			}
 
-			$this->command(['HINCRBY', $key, $name, (string) $delta]);
+			$args[] = $name;
+			$args[] = (string) $delta;
+			$has    = true;
 		}
+
+		if (!$has) {
+			return;
+		}
+
+		$this->command($args);
 	}
 
 	/**
@@ -829,31 +865,49 @@ final class RedisDriver implements CacheDriver, SharedCounterDriver {
 	}
 
 	/**
-	 * Delete all keys matching an escaped namespace pattern and literal prefix in batches.
+	 * Stream SCAN pages and delete keys matching the literal prefix in bounded batches
+	 * without buffering the entire namespace in PHP memory.
 	 *
 	 * @param string $pattern Escaped Redis glob match pattern.
 	 * @param string $literalPrefix Exact literal prefix every deleted key must begin with.
 	 * @return int Total deleted keys.
+	 * @throws CacheException On malformed SCAN reply or incomplete scan exceeding maxScanIterations.
 	 */
 	private function deleteByPattern(string $pattern, string $literalPrefix): int {
-		$keys    = [];
-
-		foreach ($this->scanKeys($pattern) as $candidate) {
-			if (str_starts_with($candidate, $literalPrefix)) {
-				$keys[] = $candidate;
-			}
-		}
-
+		$cursor  = '0';
 		$deleted = 0;
+		$loops   = 0;
 
-		foreach (array_chunk($keys, 100) as $chunk) {
-			$args = array_merge(['DEL'], $chunk);
-			$resp = $this->command($args);
+		do {
+			$response = $this->command(['SCAN', $cursor, 'MATCH', $pattern, 'COUNT', '200']);
 
-			if (is_int($resp)) {
-				$deleted += $resp;
+			if (!is_array($response) || count($response) < 2 || !is_scalar($response[0]) || !is_array($response[1])) {
+				throw new CacheException('Malformed Redis SCAN response.');
 			}
-		}
+
+			$cursor = (string) $response[0];
+			$batch  = [];
+
+			foreach ($response[1] as $candidate) {
+				if (is_string($candidate) && str_starts_with($candidate, $literalPrefix)) {
+					$batch[] = $candidate;
+				}
+			}
+
+			foreach (array_chunk($batch, 100) as $chunk) {
+				$resp = $this->command(array_merge(['DEL'], $chunk));
+
+				if (is_int($resp)) {
+					$deleted += $resp;
+				}
+			}
+
+			$loops++;
+
+			if ($this->maxScanIterations > 0 && $loops >= $this->maxScanIterations && $cursor !== '0') {
+				throw new CacheException(sprintf('Redis SCAN did not complete within %d iterations (deleted %d keys so far; retry to finish).', $this->maxScanIterations, $deleted));
+			}
+		} while ($cursor !== '0');
 
 		return $deleted;
 	}

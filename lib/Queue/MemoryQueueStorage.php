@@ -226,7 +226,7 @@ final class MemoryQueueStorage implements QueueStorage {
 
 		$row = $this->rows[$itemId];
 
-		if ($row['status'] !== QueueItem::STATUS_LEASED || !hash_equals($row['lease_token'], $leaseToken)) {
+		if ($row['status'] !== QueueItem::STATUS_LEASED || $row['lease_until'] <= $now || !hash_equals($row['lease_token'], $leaseToken)) {
 			return false;
 		}
 
@@ -263,7 +263,7 @@ final class MemoryQueueStorage implements QueueStorage {
 
 		$row = $this->rows[$itemId];
 
-		if ($row['status'] !== QueueItem::STATUS_LEASED || !hash_equals($row['lease_token'], $leaseToken)) {
+		if ($row['status'] !== QueueItem::STATUS_LEASED || $row['lease_until'] <= $now || !hash_equals($row['lease_token'], $leaseToken)) {
 			return false;
 		}
 
@@ -296,7 +296,7 @@ final class MemoryQueueStorage implements QueueStorage {
 
 		$row = $this->rows[$itemId];
 
-		if ($row['status'] !== QueueItem::STATUS_LEASED || !hash_equals($row['lease_token'], $leaseToken)) {
+		if ($row['status'] !== QueueItem::STATUS_LEASED || $row['lease_until'] <= $now || !hash_equals($row['lease_token'], $leaseToken)) {
 			return false;
 		}
 

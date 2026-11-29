@@ -366,11 +366,17 @@ final class CacheService {
 				}
 
 				$this->incrementCounter('lockContentions');
+
+				if ($initial['envelope']['e'] > 0 && $initial['envelope']['e'] <= (int) floor($this->nowFloat())) {
+					$initial = null;
+				}
 			}
 
-			$this->incrementCounter('hits');
+			if ($initial !== null) {
+				$this->incrementCounter('hits');
 
-			return $initial['envelope']['v'];
+				return $initial['envelope']['v'];
+			}
 		}
 
 		$this->incrementCounter('misses');
@@ -780,16 +786,29 @@ final class CacheService {
 		}
 
 		if ($envelope['t'] !== []) {
-			$current = $this->driver->getTagChecksums(array_keys($envelope['t']));
+			$tagNames = array_map('strval', array_keys($envelope['t']));
+			$current  = $this->driver->getTagChecksums($tagNames);
 
 			foreach ($envelope['t'] as $tag => $storedChecksum) {
-				if (($current[$tag] ?? 0) !== $storedChecksum) {
+				$tagKey = (string) $tag;
+
+				if (($current[$tagKey] ?? 0) !== $storedChecksum) {
 					if ($this->driver->deleteIfMatches($validGroup, $validKey, $raw)) {
 						$this->incrementCounter('evictions');
 					}
 
 					return null;
 				}
+			}
+
+			$nowFloat = $this->nowFloat();
+
+			if ($envelope['e'] > 0 && $envelope['e'] <= (int) floor($nowFloat)) {
+				if ($this->driver->deleteIfMatches($validGroup, $validKey, $raw)) {
+					$this->incrementCounter('evictions');
+				}
+
+				return null;
 			}
 		}
 

@@ -179,15 +179,15 @@ final class MariaDbQueueStorage implements QueueStorage {
 			$ok = $this->db->execute(
 				'UPDATE plugin_cache_queue
 				 SET lease_until = ?, cursor_json = ?, updated_at = ?
-				 WHERE id = ? AND status = ? AND lease_token = ?',
-				[$newLeaseUntil, $cursorJson, $now, $itemId, QueueItem::STATUS_LEASED, $leaseToken]
+				 WHERE id = ? AND status = ? AND lease_token = ? AND lease_until > ?',
+				[$newLeaseUntil, $cursorJson, $now, $itemId, QueueItem::STATUS_LEASED, $leaseToken, $now]
 			);
 		} else {
 			$ok = $this->db->execute(
 				'UPDATE plugin_cache_queue
 				 SET lease_until = ?, updated_at = ?
-				 WHERE id = ? AND status = ? AND lease_token = ?',
-				[$newLeaseUntil, $now, $itemId, QueueItem::STATUS_LEASED, $leaseToken]
+				 WHERE id = ? AND status = ? AND lease_token = ? AND lease_until > ?',
+				[$newLeaseUntil, $now, $itemId, QueueItem::STATUS_LEASED, $leaseToken, $now]
 			);
 		}
 
@@ -216,7 +216,7 @@ final class MariaDbQueueStorage implements QueueStorage {
 			 SET status = ?, lease_until = 0, lease_token = ?, cursor_json = ?, available_at = ?,
 			     attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
 			     updated_at = ?
-			 WHERE id = ? AND status = ? AND lease_token = ?',
+			 WHERE id = ? AND status = ? AND lease_token = ? AND lease_until > ?',
 			[
 				QueueItem::STATUS_PENDING,
 				'',
@@ -226,6 +226,7 @@ final class MariaDbQueueStorage implements QueueStorage {
 				$itemId,
 				QueueItem::STATUS_LEASED,
 				$leaseToken,
+				$now,
 			]
 		);
 
@@ -244,7 +245,7 @@ final class MariaDbQueueStorage implements QueueStorage {
 		$ok = $this->db->execute(
 			'UPDATE plugin_cache_queue
 			 SET status = ?, lease_until = 0, lease_token = ?, last_error = ?, updated_at = ?
-			 WHERE id = ? AND status = ? AND lease_token = ?',
+			 WHERE id = ? AND status = ? AND lease_token = ? AND lease_until > ?',
 			[
 				QueueItem::STATUS_COMPLETED,
 				'',
@@ -253,6 +254,7 @@ final class MariaDbQueueStorage implements QueueStorage {
 				$itemId,
 				QueueItem::STATUS_LEASED,
 				$leaseToken,
+				$now,
 			]
 		);
 

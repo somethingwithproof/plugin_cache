@@ -37,9 +37,9 @@ final class MariaDbDriver implements CacheDriver, SharedCounterDriver {
 	private readonly DbAdapter $db;
 
 	/**
-	 * Clock callable returning current Unix timestamp in seconds.
+	 * Optional custom clock callable returning current Unix timestamp in seconds.
 	 *
-	 * @var callable(): int
+	 * @var (callable(): int)|null
 	 */
 	private readonly mixed $clock;
 
@@ -51,7 +51,7 @@ final class MariaDbDriver implements CacheDriver, SharedCounterDriver {
 	 */
 	public function __construct(DbAdapter $db, ?callable $clock = null) {
 		$this->db    = $db;
-		$this->clock = $clock ?? static fn (): int => time();
+		$this->clock = $clock;
 	}
 
 	/**
@@ -72,7 +72,7 @@ final class MariaDbDriver implements CacheDriver, SharedCounterDriver {
 	 */
 	public function getRaw(string $group, string $key): ?string {
 		$id  = CacheKeyValidator::entryId($group, $key);
-		$now = ($this->clock)();
+		$now = $this->now();
 		$row = $this->db->fetchRow(
 			'SELECT payload_json, expires_at FROM plugin_cache_entries WHERE cache_id = ?',
 			[$id]
@@ -108,7 +108,7 @@ final class MariaDbDriver implements CacheDriver, SharedCounterDriver {
 	 */
 	public function setRaw(string $group, string $key, string $payload, int $ttlSeconds, array $tags = []): bool {
 		$id        = CacheKeyValidator::entryId($group, $key);
-		$now       = ($this->clock)();
+		$now       = $this->now();
 		$expiresAt = $ttlSeconds > 0 ? $now + $ttlSeconds : 0;
 		$tagsJson  = JsonCodec::encode($tags, 65536);
 		$bytes     = strlen($payload);
@@ -129,6 +129,9 @@ final class MariaDbDriver implements CacheDriver, SharedCounterDriver {
 	/**
 	 * Atomically upsert a cache entry only when the specified lock row is still held by $token.
 	 *
+	 * Uses MariaDB's UNIX_TIMESTAMP() in the same statement when no custom test clock is
+	 * injected so lock liveness is evaluated at execution time in the same clock domain as acquireLock().
+	 *
 	 * @param string $group Validated cache group name.
 	 * @param string $key Validated cache key.
 	 * @param string $payload JSON-encoded envelope string.
@@ -147,12 +150,47 @@ final class MariaDbDriver implements CacheDriver, SharedCounterDriver {
 		string $token,
 		array $tags = [],
 	): bool {
-		$id        = CacheKeyValidator::entryId($group, $key);
-		$lockId    = CacheKeyValidator::entryId(CacheKeyValidator::RESERVED_GROUP, $lockKey);
+		$id       = CacheKeyValidator::entryId($group, $key);
+		$lockId   = CacheKeyValidator::entryId(CacheKeyValidator::RESERVED_GROUP, $lockKey);
+		$tagsJson = JsonCodec::encode($tags, 65536);
+		$bytes    = strlen($payload);
+
+		if ($this->clock === null) {
+			$expiresExpr = $ttlSeconds > 0 ? 'UNIX_TIMESTAMP() + ?' : '0';
+			$params      = [$id, $group, $key, $payload, $tagsJson];
+
+			if ($ttlSeconds > 0) {
+				$params[] = $ttlSeconds;
+			}
+
+			$params[] = $bytes;
+			$params[] = $lockId;
+			$params[] = CacheKeyValidator::RESERVED_GROUP;
+			$params[] = $token;
+
+			$ok = $this->db->execute(
+				"INSERT INTO plugin_cache_entries (cache_id, cache_group, cache_key, payload_json, tags_json, created_at, expires_at, payload_bytes)
+				 SELECT ?, ?, ?, ?, ?, UNIX_TIMESTAMP(), $expiresExpr, ?
+				 FROM plugin_cache_entries AS lock_row
+				 WHERE lock_row.cache_id = ?
+				   AND lock_row.cache_group = ?
+				   AND lock_row.payload_json = ?
+				   AND lock_row.expires_at > UNIX_TIMESTAMP()
+				 LOCK IN SHARE MODE
+				 ON DUPLICATE KEY UPDATE
+				   payload_json = VALUES(payload_json),
+				   tags_json = VALUES(tags_json),
+				   created_at = VALUES(created_at),
+				   expires_at = VALUES(expires_at),
+				   payload_bytes = VALUES(payload_bytes)",
+				$params
+			);
+
+			return $ok && $this->db->affectedRows() > 0;
+		}
+
 		$now       = ($this->clock)();
 		$expiresAt = $ttlSeconds > 0 ? $now + $ttlSeconds : 0;
-		$tagsJson  = JsonCodec::encode($tags, 65536);
-		$bytes     = strlen($payload);
 
 		$ok = $this->db->execute(
 			'INSERT INTO plugin_cache_entries (cache_id, cache_group, cache_key, payload_json, tags_json, created_at, expires_at, payload_bytes)
@@ -256,7 +294,7 @@ final class MariaDbDriver implements CacheDriver, SharedCounterDriver {
 	 * @return int
 	 */
 	public function pruneExpired(?int $now = null): int {
-		$cutoff = $now ?? ($this->clock)();
+		$cutoff = $now ?? $this->now();
 		$this->db->execute('DELETE FROM plugin_cache_entries WHERE expires_at > 0 AND expires_at <= ?', [$cutoff]);
 
 		return $this->db->affectedRows();
@@ -298,32 +336,39 @@ final class MariaDbDriver implements CacheDriver, SharedCounterDriver {
 	}
 
 	/**
-	 * Atomically increment tag invalidation counters in plugin_cache_tags.
+	 * Atomically increment tag invalidation counters across the entire requested set
+	 * in a single multi-row upsert statement so readers never observe partial invalidation.
 	 *
 	 * @param list<string> $tags Validated cache tags.
 	 * @return array<string, int>
-	 * @throws CacheException When incrementing any tag fails in MariaDB.
+	 * @throws CacheException When the atomic multi-row tag increment fails in MariaDB.
 	 */
 	public function incrementTags(array $tags): array {
 		if ($tags === []) {
 			return [];
 		}
 
-		$now = ($this->clock)();
+		$now          = $this->now();
+		$placeholders = [];
+		$params       = [];
 
 		foreach ($tags as $tag) {
-			$ok = $this->db->execute(
-				'INSERT INTO plugin_cache_tags (tag, invalidations, updated_at)
-				 VALUES (?, 1, ?)
-				 ON DUPLICATE KEY UPDATE
-				   invalidations = invalidations + 1,
-				   updated_at = VALUES(updated_at)',
-				[$tag, $now]
-			);
+			$placeholders[] = '(?, 1, ?)';
+			$params[]       = $tag;
+			$params[]       = $now;
+		}
 
-			if (!$ok) {
-				throw new CacheException(sprintf('Failed to increment cache tag "%s" in MariaDB.', $tag));
-			}
+		$ok = $this->db->execute(
+			'INSERT INTO plugin_cache_tags (tag, invalidations, updated_at)
+			 VALUES ' . implode(', ', $placeholders) . '
+			 ON DUPLICATE KEY UPDATE
+			   invalidations = invalidations + 1,
+			   updated_at = VALUES(updated_at)',
+			$params
+		);
+
+		if (!$ok) {
+			throw new CacheException('Failed to atomically increment cache tags in MariaDB.');
 		}
 
 		return $this->getTagChecksums($tags);
@@ -332,15 +377,35 @@ final class MariaDbDriver implements CacheDriver, SharedCounterDriver {
 	/**
 	 * Acquire a single-flight lock row in the reserved __locks group using INSERT IGNORE.
 	 *
+	 * Uses MariaDB's UNIX_TIMESTAMP() when no custom test clock is injected so lock expiry
+	 * matches the clock domain evaluated by setRawIfLockHeld().
+	 *
 	 * @param string $lockKey Lock identifier.
 	 * @param string $token Caller-owned random token.
 	 * @param int $ttlSeconds Lease duration in seconds.
 	 * @return bool
 	 */
 	public function acquireLock(string $lockKey, string $token, int $ttlSeconds): bool {
-		$id        = CacheKeyValidator::entryId(CacheKeyValidator::RESERVED_GROUP, $lockKey);
+		$id  = CacheKeyValidator::entryId(CacheKeyValidator::RESERVED_GROUP, $lockKey);
+		$ttl = max(1, $ttlSeconds);
+
+		if ($this->clock === null) {
+			$this->db->execute(
+				'DELETE FROM plugin_cache_entries WHERE cache_id = ? AND expires_at > 0 AND expires_at <= UNIX_TIMESTAMP()',
+				[$id]
+			);
+
+			$ok = $this->db->execute(
+				'INSERT IGNORE INTO plugin_cache_entries (cache_id, cache_group, cache_key, payload_json, tags_json, created_at, expires_at, payload_bytes)
+				 VALUES (?, ?, ?, ?, ?, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() + ?, ?)',
+				[$id, CacheKeyValidator::RESERVED_GROUP, $lockKey, $token, '[]', $ttl, strlen($token)]
+			);
+
+			return $ok && $this->db->affectedRows() > 0;
+		}
+
 		$now       = ($this->clock)();
-		$expiresAt = $now + max(1, $ttlSeconds);
+		$expiresAt = $now + $ttl;
 
 		$this->db->execute(
 			'DELETE FROM plugin_cache_entries WHERE cache_id = ? AND expires_at > 0 AND expires_at <= ?',
@@ -382,7 +447,7 @@ final class MariaDbDriver implements CacheDriver, SharedCounterDriver {
 	 * @return array<string, int>
 	 */
 	public function groupCounts(): array {
-		$now  = ($this->clock)();
+		$now  = $this->now();
 		$rows = $this->db->fetchAssoc(
 			'SELECT cache_group, COUNT(*) AS cnt
 			 FROM plugin_cache_entries
@@ -412,7 +477,7 @@ final class MariaDbDriver implements CacheDriver, SharedCounterDriver {
 	 * @return array{driver: string, healthy: bool, entries: int, expired: int, bytes: int, details: array<string, mixed>}
 	 */
 	public function metrics(): array {
-		$now     = ($this->clock)();
+		$now     = $this->now();
 		$healthy = $this->ping();
 
 		if (!$healthy) {
@@ -469,27 +534,43 @@ final class MariaDbDriver implements CacheDriver, SharedCounterDriver {
 	}
 
 	/**
-	 * Atomically add positive counter deltas into plugin_cache_metrics.
+	 * Atomically add all positive counter deltas into plugin_cache_metrics in a single upsert.
 	 *
 	 * @param array<string, int> $deltas Map of counter name to positive delta.
 	 * @return void
+	 * @throws CacheException When persisting counter deltas fails in MariaDB.
 	 */
 	public function recordCounters(array $deltas): void {
-		$now = ($this->clock)();
+		$now          = $this->now();
+		$placeholders = [];
+		$params       = [];
 
 		foreach ($deltas as $name => $delta) {
 			if ($delta <= 0) {
 				continue;
 			}
 
-			$this->db->execute(
-				'INSERT INTO plugin_cache_metrics (metric_name, metric_value, updated_at)
-				 VALUES (?, ?, ?)
-				 ON DUPLICATE KEY UPDATE
-				   metric_value = metric_value + VALUES(metric_value),
-				   updated_at = VALUES(updated_at)',
-				[$name, $delta, $now]
-			);
+			$placeholders[] = '(?, ?, ?)';
+			$params[]       = $name;
+			$params[]       = $delta;
+			$params[]       = $now;
+		}
+
+		if ($placeholders === []) {
+			return;
+		}
+
+		$ok = $this->db->execute(
+			'INSERT INTO plugin_cache_metrics (metric_name, metric_value, updated_at)
+			 VALUES ' . implode(', ', $placeholders) . '
+			 ON DUPLICATE KEY UPDATE
+			   metric_value = metric_value + VALUES(metric_value),
+			   updated_at = VALUES(updated_at)',
+			$params
+		);
+
+		if (!$ok) {
+			throw new CacheException('Failed to record cache telemetry counters in MariaDB.');
 		}
 	}
 
@@ -512,5 +593,14 @@ final class MariaDbDriver implements CacheDriver, SharedCounterDriver {
 		}
 
 		return $totals;
+	}
+
+	/**
+	 * Return current Unix seconds using the injected test clock or native time().
+	 *
+	 * @return int
+	 */
+	private function now(): int {
+		return $this->clock !== null ? ($this->clock)() : time();
 	}
 }

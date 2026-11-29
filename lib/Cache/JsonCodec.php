@@ -91,8 +91,8 @@ final class JsonCodec {
 
 		if (isset($decoded['t']) && is_array($decoded['t'])) {
 			foreach ($decoded['t'] as $tag => $checksum) {
-				if (is_string($tag) && is_int($checksum) && $checksum >= 0) {
-					$tags[$tag] = $checksum;
+				if (is_int($checksum) && $checksum >= 0) {
+					$tags[(string) $tag] = $checksum;
 				}
 			}
 		}
