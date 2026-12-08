@@ -314,7 +314,7 @@ final class SetupCliConfigAndIntegrationsTest extends TestCase {
 		$this->assertSame('sync_jobs', $mcpQueues['queues'][0]['queue']);
 		$this->assertFalse(McpAbilities::userHasViewRealm(0));
 
-		// 4. API resources (canonical plugin_api descriptors).
+		// 4. API resources (canonical plugin_rest descriptors).
 		$resources = ApiResources::build(static fn (): CacheService => $cache, static fn (): QueueService => $queue);
 		$this->assertCount(2, $resources);
 		$this->assertSame('cache', $resources[0]['plugin']);

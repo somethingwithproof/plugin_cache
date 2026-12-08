@@ -136,6 +136,31 @@ final class QueueServiceTest extends TestCase {
 		}, 5, 10);
 		$this->assertSame(1, $boomSummary['deadLettered']);
 
+		// Once a handler overruns its lease, only the next owner may change the item.
+		foreach (['completed', 'continue', 'exception'] as $outcome) {
+			$name = 'expired_' . $outcome;
+			$id   = $queue->enqueue($name, ['batch' => 1]);
+			$run  = $queue->runBatch($name, static function () use (&$now, $outcome): array {
+				$now += 5;
+
+				if ($outcome === 'exception') {
+					throw new \RuntimeException('worker exceeded lease');
+				}
+
+				return ['status' => $outcome, 'cursor' => ['offset' => 10]];
+			}, 1, 10, 5);
+
+			$this->assertSame(1, $run['claimed']);
+			foreach (['completed', 'checkpointed', 'retried', 'deadLettered'] as $count) {
+				$this->assertSame(0, $run[$count]);
+			}
+			$this->assertSame(1, $queue->reclaimExpiredLeases($name));
+			$nextOwner = $queue->claim($name);
+			$this->assertNotNull($nextOwner);
+			$this->assertSame($id, $nextOwner->id);
+			$this->assertNull($nextOwner->cursor);
+		}
+
 		// Purge dead letters and completed items.
 		$this->assertSame(1, $queue->purgeDeadLetters('boom_q'));
 		$this->assertSame(1, $queue->purgeDeadLetters());

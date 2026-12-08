@@ -376,20 +376,22 @@ final class QueueService {
 						$normalizedCursor[(string) $k] = $v;
 					}
 
-					$this->checkpoint($item->id, $item->leaseToken, $normalizedCursor, $delay);
-					$checkpointed++;
+					if ($this->checkpoint($item->id, $item->leaseToken, $normalizedCursor, $delay)) {
+						$checkpointed++;
+					}
 
 					continue;
 				}
 
-				$this->storage->complete($item->id, $item->leaseToken, $this->now());
-				$completed++;
+				if ($this->complete($item->id, $item->leaseToken)) {
+					$completed++;
+				}
 			} catch (\Throwable $error) {
 				$outcome = $this->fail($item->id, $item->leaseToken, self::publicErrorSummary($error));
 
 				if ($outcome === QueueItem::STATUS_DEAD) {
 					$deadLettered++;
-				} else {
+				} elseif ($outcome === QueueItem::STATUS_PENDING) {
 					$retried++;
 				}
 			}
