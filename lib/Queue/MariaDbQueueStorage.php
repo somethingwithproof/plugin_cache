@@ -279,8 +279,8 @@ final class MariaDbQueueStorage implements QueueStorage {
 		int $now,
 	): string {
 		$row = $this->db->fetchRow(
-			'SELECT attempts, max_attempts FROM plugin_cache_queue WHERE id = ? AND status = ? AND lease_token = ?',
-			[$itemId, QueueItem::STATUS_LEASED, $leaseToken]
+			'SELECT attempts, max_attempts FROM plugin_cache_queue WHERE id = ? AND status = ? AND lease_token = ? AND lease_until > ?',
+			[$itemId, QueueItem::STATUS_LEASED, $leaseToken, $now]
 		);
 
 		if ($row === null) {
@@ -295,8 +295,8 @@ final class MariaDbQueueStorage implements QueueStorage {
 			$ok = $this->db->execute(
 				'UPDATE plugin_cache_queue
 				 SET status = ?, lease_until = 0, lease_token = ?, last_error = ?, updated_at = ?
-				 WHERE id = ? AND status = ? AND lease_token = ?',
-				[QueueItem::STATUS_DEAD, '', $truncated, $now, $itemId, QueueItem::STATUS_LEASED, $leaseToken]
+				 WHERE id = ? AND status = ? AND lease_token = ? AND lease_until > ?',
+				[QueueItem::STATUS_DEAD, '', $truncated, $now, $itemId, QueueItem::STATUS_LEASED, $leaseToken, $now]
 			);
 
 			return $ok && $this->db->affectedRows() > 0 ? QueueItem::STATUS_DEAD : '';
@@ -308,7 +308,7 @@ final class MariaDbQueueStorage implements QueueStorage {
 		$ok = $this->db->execute(
 			'UPDATE plugin_cache_queue
 			 SET status = ?, lease_until = 0, lease_token = ?, available_at = ?, last_error = ?, updated_at = ?
-			 WHERE id = ? AND status = ? AND lease_token = ?',
+			 WHERE id = ? AND status = ? AND lease_token = ? AND lease_until > ?',
 			[
 				QueueItem::STATUS_PENDING,
 				'',
@@ -318,6 +318,7 @@ final class MariaDbQueueStorage implements QueueStorage {
 				$itemId,
 				QueueItem::STATUS_LEASED,
 				$leaseToken,
+				$now,
 			]
 		);
 

@@ -688,9 +688,9 @@ function cache_abilities_register(mixed $registrar): void {
 }
 
 /**
- * plugin_api api_register_resources hook: return plain-array descriptors for cacheGroups and cacheQueues.
+ * plugin_rest api_register_resources hook: return plain-array descriptors for cacheGroups and cacheQueues.
  *
- * @param mixed $resources Existing resource list from plugin_api.
+ * @param mixed $resources Existing resource list from plugin_rest.
  * @return list<array<string, mixed>>
  */
 function cache_api_register_resources(mixed $resources = array()): array {
