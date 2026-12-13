@@ -41,19 +41,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup PHP 8.0
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
-        with:
-          php-version: '8.0'
-          coverage: none
-
       - name: Lint PHP 8.0 entry points
-        run: |
-          set -euo pipefail
-          php -v
-          for f in *.php include/*.php cli/*.php scripts/*.php; do
-            php -l "$f"
-          done
+        uses: somethingwithproof/.github/actions/plugin-lint@67b7c08e8553c5accc34c80699134bc5f9152bc5 # main
+        with:
+          paths: '*.php include/*.php cli/*.php scripts/*.php'
 
   unit-and-static-analysis:
     name: PHP ${{ matrix.php }} unit, PHPDoc, coverage, and PHPStan L9
