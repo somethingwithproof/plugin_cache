@@ -21,7 +21,6 @@ declare(strict_types=1);
 
 namespace Somethingwithproof\Cache\Tests\Unit;
 
-use PHPUnit\Framework\TestCase;
 use Somethingwithproof\Cache\Cache\CacheService;
 use Somethingwithproof\Cache\Cache\MemoryDriver;
 use Somethingwithproof\Cache\Cli\CliRunner;
@@ -39,31 +38,30 @@ use Somethingwithproof\Cache\Settings;
 use Somethingwithproof\Cache\Ui\CsrfGuard;
 use Somethingwithproof\Cache\Ui\PagesRenderer;
 
-final class SetupCliConfigAndIntegrationsTest extends TestCase {
-	protected function tearDown(): void {
+afterEach(function () {
 		cache_reset_runtime();
 		$GLOBALS['__cache_options']        = [];
 		$GLOBALS['__cache_allowed_realms'] = [];
 		$GLOBALS['__cache_enabled']        = true;
 		$GLOBALS['__cache_current_page']   = 'index.php';
-	}
+	});
 
-	public function testConfigSchemaSettingsPagesAndLog(): void {
+it('config schema settings pages and log', function () {
 		$defaults = Settings::fromRow([]);
-		$this->assertSame('mariadb', $defaults->driver);
-		$this->assertSame(300, $defaults->defaultTtl);
-		$this->assertSame(1.0, $defaults->xfetchBeta);
-		$this->assertSame(1000, $defaults->memoryCapacity);
-		$this->assertSame([], ConfigSchema::validate($defaults->toConfigArray()));
-		$this->assertCount(4, ConfigSchema::stateTables());
-		$this->assertArrayHasKey('cache_driver', $defaults->toCactiSettingsMap());
-		$this->assertArrayHasKey('cache_xfetch_beta', Settings::form());
+		expect($defaults->driver)->toBe('mariadb');
+		expect($defaults->defaultTtl)->toBe(300);
+		expect($defaults->xfetchBeta)->toBe(1.0);
+		expect($defaults->memoryCapacity)->toBe(1000);
+		expect(ConfigSchema::validate($defaults->toConfigArray()))->toBe([]);
+		expect(ConfigSchema::stateTables())->toHaveCount(4);
+		expect($defaults->toCactiSettingsMap())->toHaveKey('cache_driver');
+		expect(Settings::form())->toHaveKey('cache_xfetch_beta');
 
 		// Secret resolution supports env:VAR and ignores unconfigured refs.
 		$withRef = Settings::fromRow(['cache_redis_secret_ref' => 'env:MY_REDIS_PASS', 'cache_redis_tls' => 'on']);
-		$this->assertTrue($withRef->redisTls);
-		$this->assertSame('top-secret', $withRef->resolveRedisPassword(static fn (string $k): ?string => $k === 'MY_REDIS_PASS' ? 'top-secret' : null));
-		$this->assertNull($defaults->resolveRedisPassword());
+		expect($withRef->redisTls)->toBeTrue();
+		expect($withRef->resolveRedisPassword(static fn (string $k): ?string => $k === 'MY_REDIS_PASS' ? 'top-secret' : null))->toBe('top-secret');
+		expect($defaults->resolveRedisPassword())->toBeNull();
 
 		// Validation rejects invalid types, ranges, enums, patterns, and unknown keys.
 		$errors = ConfigSchema::validate([
@@ -74,54 +72,54 @@ final class SetupCliConfigAndIntegrationsTest extends TestCase {
 			'cache_redis_secret_ref' => 'raw-plaintext-password',
 			'plugin_cache_entries'   => [],
 		]);
-		$this->assertCount(6, $errors);
+		expect($errors)->toHaveCount(6);
 
-		$this->assertCount(3, Pages::realms());
-		$this->assertCount(3, Pages::files());
-		$this->assertCount(3, Pages::menu());
-		$this->assertCount(4, Pages::upgradeTriggers());
-		$this->assertCount(3, Pages::navigation());
-		$this->assertCount(4, Schema::tables());
+		expect(Pages::realms())->toHaveCount(3);
+		expect(Pages::files())->toHaveCount(3);
+		expect(Pages::menu())->toHaveCount(3);
+		expect(Pages::upgradeTriggers())->toHaveCount(4);
+		expect(Pages::navigation())->toHaveCount(3);
+		expect(Schema::tables())->toHaveCount(4);
 
 		$beforeLogs = count($GLOBALS['__cache_log']);
 		Log::info('i');
 		Log::warning('w');
 		Log::error('e');
-		$this->assertSame($beforeLogs + 3, count($GLOBALS['__cache_log']));
-	}
+		expect(count($GLOBALS['__cache_log']))->toBe($beforeLogs + 3);
+	});
 
-	public function testCliRunnerAllCommandsAndMaintenanceWorker(): void {
+it('cli runner all commands and maintenance worker', function () {
 		$cache  = new CacheService(new MemoryDriver(50), 300, 65536, 15, 1.0, 0, 1);
 		$queue  = new QueueService(new MemoryQueueStorage());
 		$runner = new CliRunner($cache, $queue);
 
 		$help = $runner->run(['--help']);
-		$this->assertSame(0, $help['exitCode']);
-		$this->assertStringContainsString('queue-run', $help['stdout']);
+		expect($help['exitCode'])->toBe(0);
+		expect($help['stdout'])->toContain('queue-run');
 
 		$cache->set('k1', ['a' => 1], 300, 'devices', ['device:10']);
 		$statsText = $runner->run(['stats']);
-		$this->assertSame(0, $statsText['exitCode']);
-		$this->assertStringContainsString('Driver: memory', $statsText['stdout']);
+		expect($statsText['exitCode'])->toBe(0);
+		expect($statsText['stdout'])->toContain('Driver: memory');
 
 		$statsJson = $runner->run(['stats', '--format=json']);
-		$this->assertSame(0, $statsJson['exitCode']);
+		expect($statsJson['exitCode'])->toBe(0);
 		$decodedStats = json_decode($statsJson['stdout'], true, 16, JSON_THROW_ON_ERROR);
-		$this->assertSame('memory', $decodedStats['driver']);
+		expect($decodedStats['driver'])->toBe('memory');
 
 		$inv = $runner->run(['invalidate-tag', 'device:10', '--format=json']);
-		$this->assertSame(0, $inv['exitCode']);
-		$this->assertNull($cache->get('k1', 'devices'));
-		$this->assertSame(1, $runner->run(['invalidate-tag'])['exitCode']);
+		expect($inv['exitCode'])->toBe(0);
+		expect($cache->get('k1', 'devices'))->toBeNull();
+		expect($runner->run(['invalidate-tag'])['exitCode'])->toBe(1);
 
 		$cache->set('k2', 'v2', 300, 'devices');
-		$this->assertSame(0, $runner->run(['flush', '--group=devices'])['exitCode']);
-		$this->assertSame(0, $runner->run(['flush', '--all', '--format=json'])['exitCode']);
-		$this->assertSame(1, $runner->run(['flush'])['exitCode']);
+		expect($runner->run(['flush', '--group=devices'])['exitCode'])->toBe(0);
+		expect($runner->run(['flush', '--all', '--format=json'])['exitCode'])->toBe(0);
+		expect($runner->run(['flush'])['exitCode'])->toBe(1);
 
-		$this->assertSame(0, $runner->run(['prune'])['exitCode']);
-		$this->assertSame(0, $runner->run(['prune', '--format=json'])['exitCode']);
-		$this->assertSame(0, $runner->run(['queue-status'])['exitCode']);
+		expect($runner->run(['prune'])['exitCode'])->toBe(0);
+		expect($runner->run(['prune', '--format=json'])['exitCode'])->toBe(0);
+		expect($runner->run(['queue-status'])['exitCode'])->toBe(0);
 
 		// Enqueue maintenance actions and execute through built-in cache_maintenance handler.
 		$queue->enqueue('cache_maintenance', ['action' => 'flush_group', 'group' => 'devices']);
@@ -130,23 +128,23 @@ final class SetupCliConfigAndIntegrationsTest extends TestCase {
 		$queue->enqueue('cache_maintenance', ['action' => 'unknown_op'], null, 1);
 
 		$qStatus = $runner->run(['queue-status', '--queue=cache_maintenance', '--format=json']);
-		$this->assertSame(0, $qStatus['exitCode']);
-		$this->assertStringContainsString('cache_maintenance', $qStatus['stdout']);
+		expect($qStatus['exitCode'])->toBe(0);
+		expect($qStatus['stdout'])->toContain('cache_maintenance');
 
 		$qRun = $runner->run(['queue-run', '--queue=cache_maintenance', '--limit=10', '--format=json']);
-		$this->assertSame(0, $qRun['exitCode']);
+		expect($qRun['exitCode'])->toBe(0);
 		$runData = json_decode($qRun['stdout'], true, 16, JSON_THROW_ON_ERROR);
-		$this->assertSame(3, $runData['completed']);
-		$this->assertSame(1, $runData['deadLettered']);
+		expect($runData['completed'])->toBe(3);
+		expect($runData['deadLettered'])->toBe(1);
 
 		// Queue without custom handler reclaims expired leases cleanly.
-		$this->assertSame(0, $runner->run(['queue-run', '--queue=custom_q'])['exitCode']);
-		$this->assertSame(1, $runner->run(['queue-run'])['exitCode']);
-		$this->assertSame(1, $runner->run(['stats', '--format=xml'])['exitCode']);
-		$this->assertSame(1, $runner->run(['nonexistent'])['exitCode']);
-	}
+		expect($runner->run(['queue-run', '--queue=custom_q'])['exitCode'])->toBe(0);
+		expect($runner->run(['queue-run'])['exitCode'])->toBe(1);
+		expect($runner->run(['stats', '--format=xml'])['exitCode'])->toBe(1);
+		expect($runner->run(['nonexistent'])['exitCode'])->toBe(1);
+	});
 
-	public function testEcosystemHooksCascDoctorMcpAndApi(): void {
+it('ecosystem hooks casc doctor mcp and api', function () {
 		$settings = Settings::fromRow(['cache_driver' => 'memory', 'cache_redis_secret_ref' => 'env:REDIS_PW']);
 		$cache    = new CacheService(new MemoryDriver(50), 300, 65536, 15, 1.0, 0, 1);
 		$queue    = new QueueService(new MemoryQueueStorage());
@@ -172,7 +170,7 @@ final class SetupCliConfigAndIntegrationsTest extends TestCase {
 		};
 
 		$saved = null;
-		$this->assertTrue(CascProvider::register(
+		expect(CascProvider::register(
 			$registrar,
 			static fn (): Settings => $settings,
 			static function (Settings $next) use (&$saved): bool {
@@ -180,24 +178,24 @@ final class SetupCliConfigAndIntegrationsTest extends TestCase {
 
 				return true;
 			}
-		));
-		$this->assertIsArray($captured);
-		$this->assertSame('cache', $captured['slug']);
+		))->toBeTrue();
+		expect($captured)->toBeArray();
+		expect($captured['slug'])->toBe('cache');
 
 		$exported = ($captured['export'])([]);
-		$this->assertSame('memory', $exported['cache_driver']);
-		$this->assertSame('env:REDIS_PW', $exported['cache_redis_secret_ref']);
-		$this->assertArrayNotHasKey('plugin_cache_entries', $exported);
+		expect($exported['cache_driver'])->toBe('memory');
+		expect($exported['cache_redis_secret_ref'])->toBe('env:REDIS_PW');
+		expect($exported)->not->toHaveKey('plugin_cache_entries');
 
-		$this->assertSame([], ($captured['validate'])(['cache_default_ttl' => 600]));
+		expect(($captured['validate'])(['cache_default_ttl' => 600]))->toBe([]);
 		$plan = ($captured['plan'])(['cache_default_ttl' => 600], []);
-		$this->assertCount(1, $plan);
-		$this->assertSame('update', $plan[0]['operation']);
+		expect($plan)->toHaveCount(1);
+		expect($plan[0]['operation'])->toBe('update');
 
 		$applied = ($captured['apply'])(['cache_default_ttl' => 600], 'hash123', []);
-		$this->assertTrue($applied['ok']);
-		$this->assertInstanceOf(Settings::class, $saved);
-		$this->assertSame(600, $saved->defaultTtl);
+		expect($applied['ok'])->toBeTrue();
+		expect($saved)->toBeInstanceOf(Settings::class);
+		expect($saved->defaultTtl)->toBe(600);
 
 		// 2. Doctor checks (mode=list and mode=run) & debug info.
 		$factoryCalls = 0;
@@ -214,13 +212,13 @@ final class SetupCliConfigAndIntegrationsTest extends TestCase {
 			},
 			['mode' => 'list', 'plugin' => 'cache']
 		);
-		$this->assertSame(0, $factoryCalls);
-		$this->assertCount(3, $listChecks);
+		expect($factoryCalls)->toBe(0);
+		expect($listChecks)->toHaveCount(3);
 
 		foreach ($listChecks as $check) {
-			$this->assertStringStartsWith('cache.', $check['id']);
-			$this->assertSame('cache', $check['plugin']);
-			$this->assertSame('info', $check['status']);
+			expect($check['id'])->toStartWith('cache.');
+			expect($check['plugin'])->toBe('cache');
+			expect($check['status'])->toBe('info');
 		}
 
 		$checks = DoctorChecks::buildChecks(
@@ -228,17 +226,17 @@ final class SetupCliConfigAndIntegrationsTest extends TestCase {
 			static fn (): QueueService => $queue,
 			['mode' => 'run', 'plugin' => 'cache']
 		);
-		$this->assertCount(3, $checks);
+		expect($checks)->toHaveCount(3);
 
 		foreach ($checks as $check) {
-			$this->assertStringStartsWith('cache.', $check['id']);
-			$this->assertSame('cache', $check['plugin']);
-			$this->assertSame('Cache', $check['category']);
-			$this->assertNotSame('', $check['title']);
-			$this->assertSame('ok', $check['status'], $check['id']);
-			$this->assertNotSame('', $check['message']);
-			$this->assertIsArray($check['details']);
-			$this->assertIsString($check['remediation']);
+			expect($check['id'])->toStartWith('cache.');
+			expect($check['plugin'])->toBe('cache');
+			expect($check['category'])->toBe('Cache');
+			expect($check['title'])->not->toBe('');
+			expect($check['status'])->toBe('ok', $check['id']);
+			expect($check['message'])->not->toBe('');
+			expect($check['details'])->toBeArray();
+			expect($check['remediation'])->toBeString();
 		}
 
 		$debug = DoctorChecks::buildDebugInfo(
@@ -247,18 +245,18 @@ final class SetupCliConfigAndIntegrationsTest extends TestCase {
 			static fn (): Settings => $settings,
 			'0.1.0'
 		);
-		$this->assertCount(1, $debug);
-		$this->assertSame('cache.overview', $debug[0]['id']);
-		$this->assertSame('cache', $debug[0]['plugin']);
-		$this->assertSame('configured', $debug[0]['fields']['redis_secret_ref']['value']);
+		expect($debug)->toHaveCount(1);
+		expect($debug[0]['id'])->toBe('cache.overview');
+		expect($debug[0]['plugin'])->toBe('cache');
+		expect($debug[0]['fields']['redis_secret_ref']['value'])->toBe('configured');
 
 		foreach ($debug[0]['fields'] as $fieldKey => $field) {
-			$this->assertIsString($field['label'], 'Field label must be string: ' . $fieldKey);
-			$this->assertTrue(is_scalar($field['value']), 'Field value must be scalar: ' . $fieldKey);
+			expect($field['label'])->toBeString();
+			expect(is_scalar($field['value']))->toBeTrue();
 		}
 
-		$this->assertStringNotContainsString('never-export-this', json_encode($debug, JSON_THROW_ON_ERROR));
-		$this->assertStringNotContainsString('never-leak', json_encode($debug, JSON_THROW_ON_ERROR));
+		expect(json_encode($debug, JSON_THROW_ON_ERROR))->not->toContain('never-export-this');
+		expect(json_encode($debug, JSON_THROW_ON_ERROR))->not->toContain('never-leak');
 
 		// 3. MCP abilities.
 		$abilities    = [];
@@ -283,9 +281,9 @@ final class SetupCliConfigAndIntegrationsTest extends TestCase {
 			static fn (): QueueService => $queue,
 			static fn (int $uid): bool => $uid > 0
 		);
-		$this->assertArrayHasKey('cache-get-stats', $abilities);
-		$this->assertArrayHasKey('cache-list-groups', $abilities);
-		$this->assertArrayHasKey('cache-queue-status', $abilities);
+		expect($abilities)->toHaveKey('cache-get-stats');
+		expect($abilities)->toHaveKey('cache-list-groups');
+		expect($abilities)->toHaveKey('cache-queue-status');
 
 		// Every type: array in input_schema/output_schema must define both items and maxItems.
 		foreach ($abilities as $abilityId => $spec) {
@@ -295,63 +293,63 @@ final class SetupCliConfigAndIntegrationsTest extends TestCase {
 				if (is_array($schema) && is_array($schema['properties'] ?? null)) {
 					foreach ($schema['properties'] as $propName => $propSchema) {
 						if (is_array($propSchema) && ($propSchema['type'] ?? null) === 'array') {
-							$this->assertArrayHasKey('items', $propSchema, sprintf('%s.%s.%s missing items', $abilityId, $schemaKey, $propName));
-							$this->assertIsInt($propSchema['maxItems'] ?? null, sprintf('%s.%s.%s missing integer maxItems', $abilityId, $schemaKey, $propName));
+							expect($propSchema)->toHaveKey('items');
+							expect($propSchema['maxItems'] ?? null)->toBeInt();
 						}
 					}
 				}
 			}
 		}
 
-		$this->assertSame(256, $abilities['cache-list-groups']['output_schema']['properties']['groups']['maxItems']);
-		$this->assertSame(256, $abilities['cache-queue-status']['output_schema']['properties']['queues']['maxItems']);
+		expect($abilities['cache-list-groups']['output_schema']['properties']['groups']['maxItems'])->toBe(256);
+		expect($abilities['cache-queue-status']['output_schema']['properties']['queues']['maxItems'])->toBe(256);
 
 		$mcpStats  = ($abilities['cache-get-stats']['execute'])(1, new \stdClass());
 		$mcpGroups = ($abilities['cache-list-groups']['execute'])(1, new \stdClass());
 		$mcpQueues = ($abilities['cache-queue-status']['execute'])(1, new \stdClass());
-		$this->assertSame('memory', $mcpStats['driver']);
-		$this->assertSame('devices', $mcpGroups['groups'][0]['group']);
-		$this->assertSame('sync_jobs', $mcpQueues['queues'][0]['queue']);
-		$this->assertFalse(McpAbilities::userHasViewRealm(0));
+		expect($mcpStats['driver'])->toBe('memory');
+		expect($mcpGroups['groups'][0]['group'])->toBe('devices');
+		expect($mcpQueues['queues'][0]['queue'])->toBe('sync_jobs');
+		expect(McpAbilities::userHasViewRealm(0))->toBeFalse();
 
 		// 4. API resources (canonical plugin_rest descriptors).
 		$resources = ApiResources::build(static fn (): CacheService => $cache, static fn (): QueueService => $queue);
-		$this->assertCount(2, $resources);
-		$this->assertSame('cache', $resources[0]['plugin']);
-		$this->assertSame('cacheGroups', $resources[0]['collection']);
-		$this->assertSame('cache_view.php', $resources[0]['realm_read']);
-		$this->assertCount(1, ($resources[0]['handlers']['list'])(['user_id' => 1]));
-		$this->assertSame('devices', ($resources[0]['handlers']['get'])('devices', ['user_id' => 1])['group']);
-		$this->assertNull(($resources[0]['handlers']['get'])('missing', ['user_id' => 1]));
+		expect($resources)->toHaveCount(2);
+		expect($resources[0]['plugin'])->toBe('cache');
+		expect($resources[0]['collection'])->toBe('cacheGroups');
+		expect($resources[0]['realm_read'])->toBe('cache_view.php');
+		expect(($resources[0]['handlers']['list'])(['user_id' => 1]))->toHaveCount(1);
+		expect(($resources[0]['handlers']['get'])('devices', ['user_id' => 1])['group'])->toBe('devices');
+		expect(($resources[0]['handlers']['get'])('missing', ['user_id' => 1]))->toBeNull();
 
-		$this->assertSame('cache', $resources[1]['plugin']);
-		$this->assertSame('cacheQueues', $resources[1]['collection']);
-		$this->assertSame('cache_view.php', $resources[1]['realm_read']);
-		$this->assertCount(1, ($resources[1]['handlers']['list'])(['user_id' => 1]));
-		$this->assertSame('sync_jobs', ($resources[1]['handlers']['get'])('sync_jobs', ['user_id' => 1])['queue']);
-		$this->assertNull(($resources[1]['handlers']['get'])('missing', ['user_id' => 1]));
-	}
+		expect($resources[1]['plugin'])->toBe('cache');
+		expect($resources[1]['collection'])->toBe('cacheQueues');
+		expect($resources[1]['realm_read'])->toBe('cache_view.php');
+		expect(($resources[1]['handlers']['list'])(['user_id' => 1]))->toHaveCount(1);
+		expect(($resources[1]['handlers']['get'])('sync_jobs', ['user_id' => 1])['queue'])->toBe('sync_jobs');
+		expect(($resources[1]['handlers']['get'])('missing', ['user_id' => 1]))->toBeNull();
+	});
 
-	public function testProceduralSetupHelpersHooksAndUiRenderers(): void {
-		$this->assertTrue(cache_php_supported());
-		$this->assertTrue(cache_boot());
-		$this->assertFalse(cache_refuse_unsupported_php());
+it('procedural setup helpers hooks and ui renderers', function () {
+		expect(cache_php_supported())->toBeTrue();
+		expect(cache_boot())->toBeTrue();
+		expect(cache_refuse_unsupported_php())->toBeFalse();
 
 		$info = plugin_cache_version();
-		$this->assertSame('cache', $info['name']);
-		$this->assertSame('Object Cache & Batch Queue', $info['longname']);
-		$this->assertSame('1.2.31', $info['compat']);
+		expect($info['name'])->toBe('cache');
+		expect($info['longname'])->toBe('Object Cache & Batch Queue');
+		expect($info['compat'])->toBe('1.2.31');
 
 		$cache = new CacheService(new MemoryDriver(50), 300, 65536, 15, 1.0, 0, 1);
 		$queue = new QueueService(new MemoryQueueStorage());
 		cache_reset_runtime($cache, $queue);
 
-		$this->assertTrue(cacti_cache_set('k', ['hello' => 'world'], 60, 'default', ['tag:1']));
-		$this->assertSame(['hello' => 'world'], cacti_cache_get('k'));
-		$this->assertSame('rem', cacti_cache_remember('r1', 60, static fn (): string => 'rem'));
-		$this->assertSame(1, cacti_cache_invalidate_tags(['tag:1']));
-		$this->assertNull(cacti_cache_get('k'));
-		$this->assertTrue(cacti_cache_delete('r1'));
+		expect(cacti_cache_set('k', ['hello' => 'world'], 60, 'default', ['tag:1']))->toBeTrue();
+		expect(cacti_cache_get('k'))->toBe(['hello' => 'world']);
+		expect(cacti_cache_remember('r1', 60, static fn (): string => 'rem'))->toBe('rem');
+		expect(cacti_cache_invalidate_tags(['tag:1']))->toBe(1);
+		expect(cacti_cache_get('k'))->toBeNull();
+		expect(cacti_cache_delete('r1'))->toBeTrue();
 
 		// Exercise setup.php hooks.
 		$GLOBALS['menu']     = [];
@@ -359,27 +357,27 @@ final class SetupCliConfigAndIntegrationsTest extends TestCase {
 		$GLOBALS['settings'] = [];
 		cache_config_arrays();
 		cache_config_settings();
-		$this->assertArrayHasKey('cache', $GLOBALS['tabs']);
+		expect($GLOBALS['tabs'])->toHaveKey('cache');
 		$nav = cache_draw_navigation_text([]);
-		$this->assertArrayHasKey('cache_view.php:', $nav);
+		expect($nav)->toHaveKey('cache_view.php:');
 		cache_poller_bottom();
 
 		$checks = cache_doctor_register_checks(['mode' => 'run', 'plugin' => 'cache']);
-		$this->assertCount(3, $checks);
-		$this->assertArrayNotHasKey('mode', $checks);
-		$this->assertSame('cache.driver_connectivity', $checks[0]['id']);
+		expect($checks)->toHaveCount(3);
+		expect($checks)->not->toHaveKey('mode');
+		expect($checks[0]['id'])->toBe('cache.driver_connectivity');
 
 		$debug = cache_doctor_register_debug_info(['plugin' => 'cache']);
-		$this->assertCount(1, $debug);
-		$this->assertArrayNotHasKey('plugin', $debug);
-		$this->assertSame('cache.overview', $debug[0]['id']);
-		$this->assertSame('cache', $debug[0]['plugin']);
+		expect($debug)->toHaveCount(1);
+		expect($debug)->not->toHaveKey('plugin');
+		expect($debug[0]['id'])->toBe('cache.overview');
+		expect($debug[0]['plugin'])->toBe('cache');
 
 		$resources = cache_api_register_resources([]);
-		$this->assertCount(2, $resources);
-		$this->assertSame('cacheGroups', $resources[0]['collection']);
-		$this->assertSame('cacheQueues', $resources[1]['collection']);
-		$this->assertSame('cache_view.php', $resources[0]['realm_read']);
+		expect($resources)->toHaveCount(2);
+		expect($resources[0]['collection'])->toBe('cacheGroups');
+		expect($resources[1]['collection'])->toBe('cacheQueues');
+		expect($resources[0]['realm_read'])->toBe('cache_view.php');
 
 		// Exercise PagesRenderer for all 3 console views.
 		$session = [];
@@ -388,8 +386,7 @@ final class SetupCliConfigAndIntegrationsTest extends TestCase {
 		$oper    = PagesRenderer::renderOperatorConsole($csrf, [], ['ok'], ['err']);
 		$admin   = PagesRenderer::renderAdminConsole($csrf, Settings::fromRow([]), $cache->driver()->metrics(), ['ok'], []);
 
-		$this->assertStringContainsString('Object Cache Overview', $view);
-		$this->assertStringContainsString(CsrfGuard::FIELD_NAME, $oper);
-		$this->assertStringContainsString('Driver &amp; Policy Configuration', $admin);
-	}
-}
+		expect($view)->toContain('Object Cache Overview');
+		expect($oper)->toContain(CsrfGuard::FIELD_NAME);
+		expect($admin)->toContain('Driver &amp; Policy Configuration');
+	});
