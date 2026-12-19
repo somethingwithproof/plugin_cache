@@ -21,30 +21,13 @@ declare(strict_types=1);
 
 namespace Somethingwithproof\Cache\Tests\Unit;
 
-use PHPUnit\Framework\TestCase;
 use Somethingwithproof\Cache\Queue\MariaDbQueueStorage;
 use Somethingwithproof\Cache\Queue\MemoryQueueStorage;
 use Somethingwithproof\Cache\Queue\QueueItem;
 use Somethingwithproof\Cache\Queue\QueueService;
 use Somethingwithproof\Cache\Queue\QueueStorage;
 
-final class QueueServiceTest extends TestCase {
-	public function testMemoryQueueFullLifecycleResumableBatchAndDeadLetter(): void {
-		$this->exerciseQueueLifecycle(new MemoryQueueStorage());
-	}
-
-	public function testMariaDbQueueStorageFullLifecycleAgainstSqlite(): void {
-		$this->exerciseQueueLifecycle(new MariaDbQueueStorage(new SqliteMariaDbCompatAdapter()));
-	}
-
-	/**
-	 * Exercise idempotency, fenced leases, resumable cursors, exponential backoff,
-	 * lease expiry reclaim, dead-letter triage, and bounded runBatch() execution.
-	 *
-	 * @param QueueStorage $storage Backing queue storage under test.
-	 * @return void
-	 */
-	private function exerciseQueueLifecycle(QueueStorage $storage): void {
+function wm_test_queue_service_test_exerciseQueueLifecycle(QueueStorage $storage) {
 		$now   = 1700000000;
 		$queue = new QueueService($storage, 30, 3, 65536, 10, static function () use (&$now): int {
 			return $now;
@@ -53,23 +36,23 @@ final class QueueServiceTest extends TestCase {
 		// Idempotent enqueue deduplicates on (queue_name, idempotency_key).
 		$id1 = $queue->enqueue('fleet_sync', ['totalTargets' => 100000], 'fleet-2026-11-27');
 		$id2 = $queue->enqueue('fleet_sync', ['totalTargets' => 100000], 'fleet-2026-11-27');
-		$this->assertSame($id1, $id2);
+		expect($id2)->toBe($id1);
 
 		// Claim and verify fenced lease token + heartbeat + resumable checkpoint.
 		$claimed = $queue->claim('fleet_sync', 30);
-		$this->assertInstanceOf(QueueItem::class, $claimed);
-		$this->assertSame($id1, $claimed->id);
-		$this->assertSame(1, $claimed->attempts);
-		$this->assertSame(QueueItem::STATUS_LEASED, $claimed->status);
-		$this->assertSame($id1, $claimed->toArray(true)['id']);
+		expect($claimed)->toBeInstanceOf(QueueItem::class);
+		expect($claimed->id)->toBe($id1);
+		expect($claimed->attempts)->toBe(1);
+		expect($claimed->status)->toBe(QueueItem::STATUS_LEASED);
+		expect($claimed->toArray(true)['id'])->toBe($id1);
 
 		// Wrong token is rejected by fencing check.
-		$this->assertFalse($queue->heartbeat($claimed->id, 'wrong-token', 60));
-		$this->assertTrue($queue->heartbeat($claimed->id, $claimed->leaseToken, 60, ['offset' => 25000]));
-		$this->assertTrue($queue->heartbeat($claimed->id, $claimed->leaseToken, 60));
+		expect($queue->heartbeat($claimed->id, 'wrong-token', 60))->toBeFalse();
+		expect($queue->heartbeat($claimed->id, $claimed->leaseToken, 60, ['offset' => 25000]))->toBeTrue();
+		expect($queue->heartbeat($claimed->id, $claimed->leaseToken, 60))->toBeTrue();
 
 		// Resumable batch runner processes remaining chunks via cursor checkpointing.
-		$this->assertTrue($queue->checkpoint($claimed->id, $claimed->leaseToken, ['offset' => 50000]));
+		expect($queue->checkpoint($claimed->id, $claimed->leaseToken, ['offset' => 50000]))->toBeTrue();
 
 		$summary = $queue->runBatch('fleet_sync', static function (QueueItem $item): array {
 			$offset = is_int($item->cursor['offset'] ?? null) ? $item->cursor['offset'] : 0;
@@ -82,59 +65,59 @@ final class QueueServiceTest extends TestCase {
 			return ['status' => 'completed'];
 		}, 10, 10);
 
-		$this->assertSame(2, $summary['claimed']);
-		$this->assertSame(1, $summary['checkpointed']);
-		$this->assertSame(1, $summary['completed']);
-		$this->assertSame(0, $summary['deadLettered']);
+		expect($summary['claimed'])->toBe(2);
+		expect($summary['checkpointed'])->toBe(1);
+		expect($summary['completed'])->toBe(1);
+		expect($summary['deadLettered'])->toBe(0);
 
 		$finished = $queue->find($id1);
-		$this->assertNotNull($finished);
-		$this->assertSame(QueueItem::STATUS_COMPLETED, $finished->status);
+		expect($finished)->not->toBeNull();
+		expect($finished->status)->toBe(QueueItem::STATUS_COMPLETED);
 
 		// Exponential backoff retries and dead-letter transition.
 		$failId = $queue->enqueue('redfish_poll', ['host' => 'bmc-01'], null, 2);
 
 		$attempt1 = $queue->claim('redfish_poll', 20);
-		$this->assertNotNull($attempt1);
-		$this->assertSame(QueueItem::STATUS_PENDING, $queue->fail($attempt1->id, $attempt1->leaseToken, "timeout\nline2"));
-		$this->assertNull($queue->claim('redfish_poll', 20)); // Respects 10s backoff.
+		expect($attempt1)->not->toBeNull();
+		expect($queue->fail($attempt1->id, $attempt1->leaseToken, "timeout\nline2"))->toBe(QueueItem::STATUS_PENDING);
+		expect($queue->claim('redfish_poll', 20))->toBeNull(); // Respects 10s backoff.
 
 		$now += 11;
 		$attempt2 = $queue->claim('redfish_poll', 20);
-		$this->assertNotNull($attempt2);
-		$this->assertSame(QueueItem::STATUS_DEAD, $queue->fail($attempt2->id, $attempt2->leaseToken, 'permanent error'));
+		expect($attempt2)->not->toBeNull();
+		expect($queue->fail($attempt2->id, $attempt2->leaseToken, 'permanent error'))->toBe(QueueItem::STATUS_DEAD);
 
 		$dead = $queue->deadLetters('redfish_poll');
-		$this->assertCount(1, $dead);
-		$this->assertSame($failId, $dead[0]->id);
-		$this->assertCount(1, $queue->deadLetters());
+		expect($dead)->toHaveCount(1);
+		expect($dead[0]->id)->toBe($failId);
+		expect($queue->deadLetters())->toHaveCount(1);
 
 		// Retry dead-letter item, let its lease expire, and reclaim it.
-		$this->assertTrue($queue->retryDeadLetter($failId));
-		$this->assertFalse($queue->retryDeadLetter(0));
-		$this->assertFalse($queue->retryDeadLetter($failId)); // Already pending.
+		expect($queue->retryDeadLetter($failId))->toBeTrue();
+		expect($queue->retryDeadLetter(0))->toBeFalse();
+		expect($queue->retryDeadLetter($failId))->toBeFalse(); // Already pending.
 
 		$leased = $queue->claim('redfish_poll', 10);
-		$this->assertNotNull($leased);
+		expect($leased)->not->toBeNull();
 		$now += 15;
 
 		$statusBeforeReclaim = $queue->status('redfish_poll');
-		$this->assertSame(1, $statusBeforeReclaim['redfish_poll']['expiredLeases']);
-		$this->assertSame(1, $queue->reclaimExpiredLeases('redfish_poll'));
+		expect($statusBeforeReclaim['redfish_poll']['expiredLeases'])->toBe(1);
+		expect($queue->reclaimExpiredLeases('redfish_poll'))->toBe(1);
 
 		// Exhaust remaining attempts via lease expiration reclaim -> moves to dead.
 		$leased2 = $queue->claim('redfish_poll', 10);
-		$this->assertNotNull($leased2);
+		expect($leased2)->not->toBeNull();
 		$now += 15;
-		$this->assertSame(1, $queue->reclaimExpiredLeases());
-		$this->assertSame(1, $queue->status()['redfish_poll']['dead']);
+		expect($queue->reclaimExpiredLeases())->toBe(1);
+		expect($queue->status()['redfish_poll']['dead'])->toBe(1);
 
 		// RunBatch exception handling path.
 		$queue->enqueue('boom_q', ['x' => 1], null, 1);
 		$boomSummary = $queue->runBatch('boom_q', static function (QueueItem $item): array {
 			throw new \RuntimeException('simulated worker crash');
 		}, 5, 10);
-		$this->assertSame(1, $boomSummary['deadLettered']);
+		expect($boomSummary['deadLettered'])->toBe(1);
 
 		// Once a handler overruns its lease, only the next owner may change the item.
 		foreach (['completed', 'continue', 'exception'] as $outcome) {
@@ -150,21 +133,28 @@ final class QueueServiceTest extends TestCase {
 				return ['status' => $outcome, 'cursor' => ['offset' => 10]];
 			}, 1, 10, 5);
 
-			$this->assertSame(1, $run['claimed']);
+			expect($run['claimed'])->toBe(1);
 			foreach (['completed', 'checkpointed', 'retried', 'deadLettered'] as $count) {
-				$this->assertSame(0, $run[$count]);
+				expect($run[$count])->toBe(0);
 			}
-			$this->assertSame(1, $queue->reclaimExpiredLeases($name));
+			expect($queue->reclaimExpiredLeases($name))->toBe(1);
 			$nextOwner = $queue->claim($name);
-			$this->assertNotNull($nextOwner);
-			$this->assertSame($id, $nextOwner->id);
-			$this->assertNull($nextOwner->cursor);
+			expect($nextOwner)->not->toBeNull();
+			expect($nextOwner->id)->toBe($id);
+			expect($nextOwner->cursor)->toBeNull();
 		}
 
 		// Purge dead letters and completed items.
-		$this->assertSame(1, $queue->purgeDeadLetters('boom_q'));
-		$this->assertSame(1, $queue->purgeDeadLetters());
+		expect($queue->purgeDeadLetters('boom_q'))->toBe(1);
+		expect($queue->purgeDeadLetters())->toBe(1);
 		$now += 100;
-		$this->assertSame(1, $queue->purgeCompleted(50));
+		expect($queue->purgeCompleted(50))->toBe(1);
 	}
-}
+
+it('memory queue full lifecycle resumable batch and dead letter', function () {
+		wm_test_queue_service_test_exerciseQueueLifecycle(new MemoryQueueStorage());
+	});
+
+it('maria db queue storage full lifecycle against sqlite', function () {
+		wm_test_queue_service_test_exerciseQueueLifecycle(new MariaDbQueueStorage(new SqliteMariaDbCompatAdapter()));
+	});

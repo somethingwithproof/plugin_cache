@@ -21,7 +21,6 @@ declare(strict_types=1);
 
 namespace Somethingwithproof\Cache\Tests\Security;
 
-use PHPUnit\Framework\TestCase;
 use Somethingwithproof\Cache\Cache\CacheException;
 use Somethingwithproof\Cache\Cache\CacheKeyValidator;
 use Somethingwithproof\Cache\Cache\CacheService;
@@ -34,8 +33,7 @@ use Somethingwithproof\Cache\Queue\QueueService;
 use Somethingwithproof\Cache\Ui\CsrfGuard;
 use Somethingwithproof\Cache\Ui\PagesRenderer;
 
-final class SecurityBoundaryTest extends TestCase {
-	public function testZeroPhpSerializeOrUnserializeCallsInProductionCode(): void {
+it('zero php serialize or unserialize calls in production code', function () {
 		$root  = dirname(__DIR__, 2);
 		$files = [
 			$root . '/setup.php',
@@ -57,7 +55,7 @@ final class SecurityBoundaryTest extends TestCase {
 
 		foreach ($files as $file) {
 			$source = file_get_contents($file);
-			$this->assertIsString($source);
+			expect($source)->toBeString();
 			$tokens = token_get_all($source);
 			$count  = count($tokens);
 
@@ -77,32 +75,32 @@ final class SecurityBoundaryTest extends TestCase {
 						continue;
 					}
 
-					$this->assertNotSame('(', $tokens[$j], 'Forbidden PHP serialize()/unserialize() call detected in ' . $file);
+					expect($tokens[$j])->not->toBe('(', 'Forbidden PHP serialize()/unserialize() call detected in ' . $file);
 
 					break;
 				}
 			}
 		}
-	}
+	});
 
-	public function testJsonCodecRejectsArbitraryPhpObjectsAndOversizedPayloads(): void {
+it('json codec rejects arbitrary php objects and oversized payloads', function () {
 		$arbitrary = new \DateTimeImmutable();
 
 		try {
 			JsonCodec::encode($arbitrary, 4096);
 			$this->fail('Expected CacheException for non-JsonSerializable object.');
 		} catch (CacheException $error) {
-			$this->assertStringContainsString('Cannot cache arbitrary PHP object', $error->getMessage());
+			expect($error->getMessage())->toContain('Cannot cache arbitrary PHP object');
 		}
 
 		$service = new CacheService(new MemoryDriver(50), 60, 1024);
 
-		$this->expectException(CacheException::class);
-		$this->expectExceptionMessage('exceeds configured limit');
-		$service->set('big', str_repeat('A', 2000));
-	}
+		expect(static function () use ($service): void {
+			$service->set('big', str_repeat('A', 2000));
+		})->toThrow(CacheException::class, 'exceeds configured limit');
+	});
 
-	public function testValidatorBlocksInjectionControlCharsAndReservedLockGroup(): void {
+it('validator blocks injection control chars and reserved lock group', function () {
 		$badKeys = [
 			'',
 			"key\r\nFLUSHALL\r\n",
@@ -124,7 +122,7 @@ final class SecurityBoundaryTest extends TestCase {
 			CacheKeyValidator::validateGroup('__locks');
 			$this->fail('Expected CacheException for reserved __locks group.');
 		} catch (CacheException $error) {
-			$this->assertStringContainsString('reserved', $error->getMessage());
+			expect($error->getMessage())->toContain('reserved');
 		}
 
 		try {
@@ -147,40 +145,41 @@ final class SecurityBoundaryTest extends TestCase {
 			$this->addToAssertionCount(1);
 		}
 
-		$this->expectException(CacheException::class);
-		CacheKeyValidator::validateTtl(-1);
-	}
+		expect(static function (): void {
+			CacheKeyValidator::validateTtl(-1);
+		})->toThrow(CacheException::class);
+	});
 
-	public function testQueueEnforcesPayloadLimitAndLeaseFencing(): void {
+it('queue enforces payload limit and lease fencing', function () {
 		$queue = new QueueService(new MemoryQueueStorage(), 30, 3, 1024);
 
 		try {
 			$queue->enqueue('q1', ['blob' => str_repeat('X', 2000)]);
 			$this->fail('Expected CacheException for oversized queue payload.');
 		} catch (CacheException $error) {
-			$this->assertStringContainsString('exceeds configured limit', $error->getMessage());
+			expect($error->getMessage())->toContain('exceeds configured limit');
 		}
 
 		$id      = $queue->enqueue('q1', ['job' => 'ok']);
 		$claimed = $queue->claim('q1', 30);
-		$this->assertNotNull($claimed);
+		expect($claimed)->not->toBeNull();
 
 		// Forged lease token cannot complete, fail, or checkpoint the leased item.
-		$this->assertFalse($queue->complete($id, str_repeat('0', 32)));
-		$this->assertSame('', $queue->fail($id, str_repeat('0', 32), 'spoofed'));
-		$this->assertFalse($queue->checkpoint($id, str_repeat('0', 32), ['offset' => 1]));
-		$this->assertTrue($queue->complete($id, $claimed->leaseToken));
-	}
+		expect($queue->complete($id, str_repeat('0', 32)))->toBeFalse();
+		expect($queue->fail($id, str_repeat('0', 32), 'spoofed'))->toBe('');
+		expect($queue->checkpoint($id, str_repeat('0', 32), ['offset' => 1]))->toBeFalse();
+		expect($queue->complete($id, $claimed->leaseToken))->toBeTrue();
+	});
 
-	public function testCsrfGuardAndThreeTierRbacEnforcement(): void {
+it('csrf guard and three tier rbac enforcement', function () {
 		$session = [];
 		$token   = CsrfGuard::token($session);
 
-		$this->assertSame(64, strlen($token));
-		$this->assertTrue(CsrfGuard::verify($session, $token));
-		$this->assertFalse(CsrfGuard::verify($session, ''));
-		$this->assertFalse(CsrfGuard::verify($session, str_repeat('a', 64)));
-		$this->assertFalse(CsrfGuard::verify([], $token));
+		expect(strlen($token))->toBe(64);
+		expect(CsrfGuard::verify($session, $token))->toBeTrue();
+		expect(CsrfGuard::verify($session, ''))->toBeFalse();
+		expect(CsrfGuard::verify($session, str_repeat('a', 64)))->toBeFalse();
+		expect(CsrfGuard::verify([], $token))->toBeFalse();
 
 		// Test 3-tier RBAC inheritance (Admin > Operator > View) and unauthenticated denial.
 		$GLOBALS['user_auth_realm_filenames'] = [
@@ -194,33 +193,33 @@ final class SecurityBoundaryTest extends TestCase {
 		$_SESSION                         = [];
 		$GLOBALS['__cache_current_page']  = 'cache_operator.php';
 		$GLOBALS['__cache_allowed_realms'] = [];
-		$this->assertFalse(cache_page_allowed());
+		expect(cache_page_allowed())->toBeFalse();
 
 		// View-only user allowed on cache_view.php, denied on cache_operator.php and cache_admin.php.
 		$_SESSION                         = ['sess_user_id' => 5];
 		$GLOBALS['__cache_allowed_realms'] = [201];
 		$GLOBALS['__cache_current_page']  = 'cache_view.php';
-		$this->assertTrue(cache_page_allowed());
+		expect(cache_page_allowed())->toBeTrue();
 		$GLOBALS['__cache_current_page']  = 'cache_operator.php';
-		$this->assertFalse(cache_page_allowed());
+		expect(cache_page_allowed())->toBeFalse();
 		$GLOBALS['__cache_current_page']  = 'cache_admin.php';
-		$this->assertFalse(cache_page_allowed());
+		expect(cache_page_allowed())->toBeFalse();
 
 		// Admin user inherits Operator and View realms.
 		$GLOBALS['__cache_allowed_realms'] = [203];
 		$GLOBALS['__cache_current_page']  = 'cache_view.php';
-		$this->assertTrue(cache_page_allowed());
+		expect(cache_page_allowed())->toBeTrue();
 		$GLOBALS['__cache_current_page']  = 'cache_operator.php';
-		$this->assertTrue(cache_page_allowed());
+		expect(cache_page_allowed())->toBeTrue();
 
 		$_SESSION = [];
-	}
+	});
 
-	public function testConfigRejectsRawRedisSecretsAndUiEscapesXss(): void {
+it('config rejects raw redis secrets and ui escapes xss', function () {
 		$errors = ConfigSchema::validate(['cache_redis_secret_ref' => 's3cr3t-password']);
-		$this->assertNotEmpty($errors);
-		$this->assertSame([], ConfigSchema::validate(['cache_redis_secret_ref' => 'env:CACTI_REDIS_AUTH']));
-		$this->assertSame([], ConfigSchema::validate(['cache_redis_secret_ref' => 'vault:cache:redis_pass']));
+		expect($errors)->not->toBeEmpty();
+		expect(ConfigSchema::validate(['cache_redis_secret_ref' => 'env:CACTI_REDIS_AUTH']))->toBe([]);
+		expect(ConfigSchema::validate(['cache_redis_secret_ref' => 'vault:cache:redis_pass']))->toBe([]);
 
 		$xssItem = new QueueItem(
 			1,
@@ -246,12 +245,12 @@ final class SecurityBoundaryTest extends TestCase {
 			['<b>bad</b>']
 		);
 
-		$this->assertStringNotContainsString('<script>alert(1)</script>', $html);
-		$this->assertStringNotContainsString('<img src=x onerror=alert(1)>', $html);
-		$this->assertStringContainsString('&lt;script&gt;alert(1)&lt;/script&gt;', $html);
-	}
+		expect($html)->not->toContain('<script>alert(1)</script>');
+		expect($html)->not->toContain('<img src=x onerror=alert(1)>');
+		expect($html)->toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+	});
 
-	public function testRunBatchPersistsOnlyAllowlistedErrorCodesNotRawExceptionMessages(): void {
+it('run batch persists only allowlisted error codes not raw exception messages', function () {
 		$queue = new QueueService(new MemoryQueueStorage(), 30, 1, 65536, 10);
 		$id    = $queue->enqueue('secrets_q', ['job' => 'sync'], null, 1);
 
@@ -259,12 +258,11 @@ final class SecurityBoundaryTest extends TestCase {
 			throw new \RuntimeException('PDO failed for mysql://admin:SuperSecretToken99@db.internal/cacti');
 		}, 5, 10);
 
-		$this->assertSame(1, $summary['deadLettered']);
+		expect($summary['deadLettered'])->toBe(1);
 		$dead = $queue->find($id);
-		$this->assertNotNull($dead);
-		$this->assertSame(QueueItem::STATUS_DEAD, $dead->status);
-		$this->assertSame('RUNTIME_ERROR', $dead->lastError);
-		$this->assertStringNotContainsString('SuperSecretToken99', $dead->lastError);
-		$this->assertSame('RUNTIME_ERROR', $dead->toArray(false)['lastError']);
-	}
-}
+		expect($dead)->not->toBeNull();
+		expect($dead->status)->toBe(QueueItem::STATUS_DEAD);
+		expect($dead->lastError)->toBe('RUNTIME_ERROR');
+		expect($dead->lastError)->not->toContain('SuperSecretToken99');
+		expect($dead->toArray(false)['lastError'])->toBe('RUNTIME_ERROR');
+	});

@@ -21,7 +21,6 @@ declare(strict_types=1);
 
 namespace Somethingwithproof\Cache\Tests\Unit;
 
-use PHPUnit\Framework\TestCase;
 use Somethingwithproof\Cache\Cache\ApcuDriver;
 use Somethingwithproof\Cache\Cache\CacheService;
 use Somethingwithproof\Cache\Cache\MemoryDriver;
@@ -35,14 +34,8 @@ use Somethingwithproof\Cache\Queue\QueueService;
  * Unit tests for CacheMetricsCollector, script-server entry point, buffered
  * RESP2 parsing, and indexed MemoryQueueStorage ordering invariants.
  */
-final class CacheMetricsAndPerfTest extends TestCase {
-	/**
-	 * Verify Cacti field:value metrics formatting across cache hits, misses, XFetch refreshes,
-	 * S3-FIFO evictions, and queue depths, plus 'U' fallback when backend is unhealthy.
-	 *
-	 * @return void
-	 */
-	public function testCacheMetricsCollectorFormatsAllFieldsAndHandlesUnhealthyBackend(): void {
+
+it('cache metrics collector formats all fields and handles unhealthy backend', function () {
 		$now     = 1700000000.0;
 		$randVal = 0.01;
 		$driver  = new MemoryDriver(10, static function () use (&$now): int {
@@ -91,43 +84,43 @@ final class CacheMetricsAndPerfTest extends TestCase {
 		$queue->enqueue('q1', ['a' => 1]);
 		$queue->enqueue('q1', ['a' => 2]);
 		$leased = $queue->claim('q1', 60);
-		$this->assertNotNull($leased);
+		expect($leased)->not->toBeNull();
 
 		$queue->enqueue('q2', ['b' => 1], null, 1);
 		$toDead = $queue->claim('q2', 60);
-		$this->assertNotNull($toDead);
+		expect($toDead)->not->toBeNull();
 		$queue->fail($toDead->id, $toDead->leaseToken, 'fatal');
 
 		$collector = new CacheMetricsCollector($cache, $queue);
 		$metrics   = $collector->collect();
 
-		$this->assertTrue($metrics['healthy']);
-		$this->assertGreaterThanOrEqual(1, $metrics['hits']);
-		$this->assertGreaterThanOrEqual(2, $metrics['misses']);
-		$this->assertGreaterThan(0.0, $metrics['hit_ratio_pct']);
-		$this->assertGreaterThan(0, $metrics['evictions']);
-		$this->assertSame(1, $metrics['xfetch_refreshes']);
-		$this->assertGreaterThan(0, $metrics['entries_count']);
-		$this->assertSame(1, $metrics['queue_pending']);
-		$this->assertSame(1, $metrics['queue_leased']);
-		$this->assertSame(1, $metrics['queue_dead_letter']);
-		$this->assertGreaterThan(0, $metrics['memory_bytes']);
+		expect($metrics['healthy'])->toBeTrue();
+		expect($metrics['hits'])->toBeGreaterThanOrEqual(1);
+		expect($metrics['misses'])->toBeGreaterThanOrEqual(2);
+		expect($metrics['hit_ratio_pct'])->toBeGreaterThan(0.0);
+		expect($metrics['evictions'])->toBeGreaterThan(0);
+		expect($metrics['xfetch_refreshes'])->toBe(1);
+		expect($metrics['entries_count'])->toBeGreaterThan(0);
+		expect($metrics['queue_pending'])->toBe(1);
+		expect($metrics['queue_leased'])->toBe(1);
+		expect($metrics['queue_dead_letter'])->toBe(1);
+		expect($metrics['memory_bytes'])->toBeGreaterThan(0);
 
 		$line = $collector->render();
-		$this->assertStringContainsString('hits:' . $metrics['hits'], $line);
-		$this->assertStringContainsString('misses:' . $metrics['misses'], $line);
-		$this->assertStringContainsString('hit_ratio_pct:' . sprintf('%.2f', $metrics['hit_ratio_pct']), $line);
-		$this->assertStringContainsString('evictions:' . $metrics['evictions'], $line);
-		$this->assertStringContainsString('xfetch_refreshes:1', $line);
-		$this->assertStringContainsString('entries_count:' . $metrics['entries_count'], $line);
-		$this->assertStringContainsString('queue_pending:1', $line);
-		$this->assertStringContainsString('queue_leased:1', $line);
-		$this->assertStringContainsString('queue_dead_letter:1', $line);
-		$this->assertStringContainsString('memory_bytes:' . $metrics['memory_bytes'], $line);
+		expect($line)->toContain('hits:' . $metrics['hits']);
+		expect($line)->toContain('misses:' . $metrics['misses']);
+		expect($line)->toContain('hit_ratio_pct:' . sprintf('%.2f', $metrics['hit_ratio_pct']));
+		expect($line)->toContain('evictions:' . $metrics['evictions']);
+		expect($line)->toContain('xfetch_refreshes:1');
+		expect($line)->toContain('entries_count:' . $metrics['entries_count']);
+		expect($line)->toContain('queue_pending:1');
+		expect($line)->toContain('queue_leased:1');
+		expect($line)->toContain('queue_dead_letter:1');
+		expect($line)->toContain('memory_bytes:' . $metrics['memory_bytes']);
 
 		// Single metric selection and unknown field fallback.
-		$this->assertSame('1', $collector->render('queue_dead_letter'));
-		$this->assertSame('U', $collector->render('not_a_real_metric'));
+		expect($collector->render('queue_dead_letter'))->toBe('1');
+		expect($collector->render('not_a_real_metric'))->toBe('U');
 
 		// Unhealthy backend must emit RRDtool unknown ('U') values rather than false zeros.
 		$disabledStore          = new InMemoryApcuStore();
@@ -135,24 +128,16 @@ final class CacheMetricsAndPerfTest extends TestCase {
 		$unhealthyCache         = new CacheService(new ApcuDriver('test:', $disabledStore));
 		$unhealthyCollector     = new CacheMetricsCollector($unhealthyCache, $queue);
 
-		$this->assertSame(
-			'hits:U misses:U hit_ratio_pct:U evictions:U xfetch_refreshes:U entries_count:U queue_pending:U queue_leased:U queue_dead_letter:U memory_bytes:U',
-			$unhealthyCollector->render()
-		);
-		$this->assertSame('U', $unhealthyCollector->render('hits'));
-	}
+		expect($unhealthyCollector->render())->toBe('hits:U misses:U hit_ratio_pct:U evictions:U xfetch_refreshes:U entries_count:U queue_pending:U queue_leased:U queue_dead_letter:U memory_bytes:U');
+		expect($unhealthyCollector->render('hits'))->toBe('U');
+	});
 
-	/**
-	 * Verify script-server entry point runs safely in script-server mode without leaking secrets.
-	 *
-	 * @return void
-	 */
-	public function testScriptServerEntryPointFunctionAndNoSecrets(): void {
+it('script server entry point function and no secrets', function () {
 		$beforeErrorReporting    = error_reporting();
 		$called_by_script_server = true;
 		require_once dirname(__DIR__, 2) . '/scripts/ss_cache_stats.php';
-		$this->assertSame($beforeErrorReporting, error_reporting());
-		$this->assertTrue(function_exists('ss_cache_stats'));
+		expect(error_reporting())->toBe($beforeErrorReporting);
+		expect(function_exists('ss_cache_stats'))->toBeTrue();
 
 		$cache = new CacheService(new MemoryDriver(50));
 		$queue = new QueueService(new MemoryQueueStorage());
@@ -163,24 +148,18 @@ final class CacheMetricsAndPerfTest extends TestCase {
 			$cache->get('sample');
 			$output = ss_cache_stats();
 
-			$this->assertStringContainsString('hits:1', $output);
-			$this->assertStringContainsString('entries_count:1', $output);
-			$this->assertStringContainsString('queue_dead_letter:0', $output);
-			$this->assertStringNotContainsString('password', strtolower($output));
-			$this->assertStringNotContainsString('secret', strtolower($output));
-			$this->assertSame('1', ss_cache_stats('hits'));
+			expect($output)->toContain('hits:1');
+			expect($output)->toContain('entries_count:1');
+			expect($output)->toContain('queue_dead_letter:0');
+			expect(strtolower($output))->not->toContain('password');
+			expect(strtolower($output))->not->toContain('secret');
+			expect(ss_cache_stats('hits'))->toBe('1');
 		} finally {
 			cache_reset_runtime(null, null);
 		}
-	}
+	});
 
-	/**
-	 * Verify MemoryQueueStorage min-heap preserves strict (available_at, id) ordering across
-	 * delayed enqueues, checkpoints, retries, and purges.
-	 *
-	 * @return void
-	 */
-	public function testMemoryQueueHeapOrderingAndIdempotencyPurge(): void {
+it('memory queue heap ordering and idempotency purge', function () {
 		$now   = 1700000000;
 		$queue = new QueueService(new MemoryQueueStorage(), 30, 3, 65536, 10, static function () use (&$now): int {
 			return $now;
@@ -191,37 +170,32 @@ final class CacheMetricsAndPerfTest extends TestCase {
 		$idSecond  = $queue->enqueue('q', ['order' => 2], 'k-second', 3, 0);
 
 		$c1 = $queue->claim('q');
-		$this->assertInstanceOf(QueueItem::class, $c1);
-		$this->assertSame($idFirst, $c1->id);
+		expect($c1)->toBeInstanceOf(QueueItem::class);
+		expect($c1->id)->toBe($idFirst);
 		$queue->complete($c1->id, $c1->leaseToken);
 
 		$c2 = $queue->claim('q');
-		$this->assertInstanceOf(QueueItem::class, $c2);
-		$this->assertSame($idSecond, $c2->id);
+		expect($c2)->toBeInstanceOf(QueueItem::class);
+		expect($c2->id)->toBe($idSecond);
 		$queue->complete($c2->id, $c2->leaseToken);
 
 		// Delayed item is not claimable until $now advances.
-		$this->assertNull($queue->claim('q'));
+		expect($queue->claim('q'))->toBeNull();
 		$now += 25;
 		$c3   = $queue->claim('q');
-		$this->assertInstanceOf(QueueItem::class, $c3);
-		$this->assertSame($idDelayed, $c3->id);
+		expect($c3)->toBeInstanceOf(QueueItem::class);
+		expect($c3->id)->toBe($idDelayed);
 		$queue->complete($c3->id, $c3->leaseToken);
 
 		// Purging completed items clears idempotency index so key can be re-enqueued cleanly.
-		$this->assertSame(3, $queue->purgeCompleted(0));
+		expect($queue->purgeCompleted(0))->toBe(3);
 		$reId = $queue->enqueue('q', ['order' => 4], 'k-first', 3, 0);
-		$this->assertGreaterThan($idSecond, $reId);
-	}
+		expect($reId)->toBeGreaterThan($idSecond);
+	});
 
-	/**
-	 * Verify RedisDriver buffered RESP2 reader compacts cleanly across large multi-bulk responses.
-	 *
-	 * @return void
-	 */
-	public function testRedisDriverBufferedMultiBulkAndCompaction(): void {
+it('redis driver buffered multi bulk and compaction', function () {
 		$pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
-		$this->assertIsArray($pair);
+		expect($pair)->toBeArray();
 		[$client, $server] = $pair;
 		stream_set_blocking($server, false);
 
@@ -240,8 +214,8 @@ final class CacheMetricsAndPerfTest extends TestCase {
 		for ($round = 0; $round < 3; $round++) {
 			fwrite($server, $resp);
 			$checksums = $driver->getTagChecksums($tags);
-			$this->assertCount(64, $checksums);
-			$this->assertSame(64, $checksums['dev:63']);
+			expect($checksums)->toHaveCount(64);
+			expect($checksums['dev:63'])->toBe(64);
 
 			while (($drained = fread($server, 65536)) !== '' && $drained !== false) {
 			}
@@ -249,5 +223,4 @@ final class CacheMetricsAndPerfTest extends TestCase {
 
 		$driver->disconnect();
 		fclose($server);
-	}
-}
+	});

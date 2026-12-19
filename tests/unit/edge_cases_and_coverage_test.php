@@ -21,7 +21,6 @@ declare(strict_types=1);
 
 namespace Somethingwithproof\Cache\Tests\Unit;
 
-use PHPUnit\Framework\TestCase;
 use Somethingwithproof\Cache\Cache\ApcuDriver;
 use Somethingwithproof\Cache\Cache\CacheDriver;
 use Somethingwithproof\Cache\Cache\CacheException;
@@ -40,16 +39,15 @@ use Somethingwithproof\Cache\Queue\QueueService;
 use Somethingwithproof\Cache\Settings;
 use Somethingwithproof\Cache\Ui\PagesRenderer;
 
-final class EdgeCasesAndCoverageTest extends TestCase {
-	protected function tearDown(): void {
+afterEach(function () {
 		cache_reset_runtime();
 		$GLOBALS['__cache_options']        = [];
 		$GLOBALS['__cache_allowed_realms'] = [];
 		$GLOBALS['__cache_enabled']        = true;
 		$GLOBALS['__cache_current_page']   = 'index.php';
-	}
+	});
 
-	public function testDoctorChecksWarningAndCriticalBranches(): void {
+it('doctor checks warning and critical branches', function () {
 		$unhealthyDriver = new class () implements CacheDriver {
 			public function name(): string {
 				return 'redis';
@@ -137,24 +135,24 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 		// One dead-letter item triggers warning.
 		$queue->enqueue('q1', ['a' => 1], null, 1);
 		$item = $queue->claim('q1', 10);
-		$this->assertNotNull($item);
+		expect($item)->not->toBeNull();
 		$queue->fail($item->id, $item->leaseToken, 'boom');
 
 		$checks = DoctorChecks::buildChecks(static fn (): CacheService => $cache, static fn (): QueueService => $queue);
-		$this->assertSame('fail', $checks[0]['status']);
-		$this->assertSame('warn', $checks[1]['status']);
-		$this->assertSame('warn', $checks[2]['status']);
+		expect($checks[0]['status'])->toBe('fail');
+		expect($checks[1]['status'])->toBe('warn');
+		expect($checks[2]['status'])->toBe('warn');
 
 		// 50+ dead-letter items escalate queue health to fail.
 		for ($i = 0; $i < 50; $i++) {
 			$queue->enqueue('q1', ['i' => $i], null, 1);
 			$next = $queue->claim('q1', 10);
-			$this->assertNotNull($next);
+			expect($next)->not->toBeNull();
 			$queue->fail($next->id, $next->leaseToken, 'fail');
 		}
 
 		$escalatedChecks = DoctorChecks::buildChecks(static fn (): CacheService => $cache, static fn (): QueueService => $queue);
-		$this->assertSame('fail', $escalatedChecks[2]['status']);
+		expect($escalatedChecks[2]['status'])->toBe('fail');
 
 		// Exception during driver ping or queue status is caught and reported as fail.
 		$throwingChecks = DoctorChecks::buildChecks(
@@ -165,30 +163,30 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 				throw new \RuntimeException('queue table unavailable');
 			}
 		);
-		$this->assertSame('fail', $throwingChecks[0]['status']);
-		$this->assertSame('fail', $throwingChecks[1]['status']);
-		$this->assertSame('fail', $throwingChecks[2]['status']);
-	}
+		expect($throwingChecks[0]['status'])->toBe('fail');
+		expect($throwingChecks[1]['status'])->toBe('fail');
+		expect($throwingChecks[2]['status'])->toBe('fail');
+	});
 
-	public function testCascProviderErrorPathsAndSetupDriverFactories(): void {
+it('casc provider error paths and setup driver factories', function () {
 		$settings = Settings::fromRow([]);
-		$this->assertFalse(CascProvider::register(new \stdClass(), static fn (): Settings => $settings, static fn (): bool => true));
+		expect(CascProvider::register(new \stdClass(), static fn (): Settings => $settings, static fn (): bool => true))->toBeFalse();
 
 		$desc     = CascProvider::descriptor(static fn (): Settings => $settings, static fn (): bool => true);
 		$badPlan  = ($desc['plan'])(['cache_driver' => 'bogus'], []);
-		$this->assertSame('error', $badPlan[0]['operation']);
+		expect($badPlan[0]['operation'])->toBe('error');
 		$badApply = ($desc['apply'])(['cache_driver' => 'bogus'], 'h', []);
-		$this->assertFalse($badApply['ok']);
+		expect($badApply['ok'])->toBeFalse();
 
 		// Test setup.php driver factory for all 4 driver types + default singleton wiring.
-		$this->assertInstanceOf(MemoryDriver::class, cache_driver(Settings::fromRow(['cache_driver' => 'memory'])));
-		$this->assertInstanceOf(ApcuDriver::class, cache_driver(Settings::fromRow(['cache_driver' => 'apcu'])));
-		$this->assertInstanceOf(RedisDriver::class, cache_driver(Settings::fromRow(['cache_driver' => 'redis'])));
-		$this->assertInstanceOf(MemoryDriver::class, cache_driver(Settings::fromRow(['cache_driver' => 'mariadb'])));
+		expect(cache_driver(Settings::fromRow(['cache_driver' => 'memory'])))->toBeInstanceOf(MemoryDriver::class);
+		expect(cache_driver(Settings::fromRow(['cache_driver' => 'apcu'])))->toBeInstanceOf(ApcuDriver::class);
+		expect(cache_driver(Settings::fromRow(['cache_driver' => 'redis'])))->toBeInstanceOf(RedisDriver::class);
+		expect(cache_driver(Settings::fromRow(['cache_driver' => 'mariadb'])))->toBeInstanceOf(MemoryDriver::class);
 
 		cache_reset_runtime();
-		$this->assertInstanceOf(CacheService::class, cache_service());
-		$this->assertInstanceOf(QueueService::class, cache_queue_service());
+		expect(cache_service())->toBeInstanceOf(CacheService::class);
+		expect(cache_queue_service())->toBeInstanceOf(QueueService::class);
 
 		// Exercise setup.php ecosystem hooks with mock registrars and non-objects.
 		cache_casc_register_providers('not-an-object');
@@ -210,7 +208,7 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 			}
 		};
 		cache_casc_register_providers($cascReg);
-		$this->assertIsArray($cascCaptured);
+		expect($cascCaptured)->toBeArray();
 
 		$mcpCount = 0;
 		$mcpReg   = new class ($mcpCount) {
@@ -228,7 +226,7 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 			}
 		};
 		cache_abilities_register($mcpReg);
-		$this->assertSame(3, $mcpCount);
+		expect($mcpCount)->toBe(3);
 
 		// Exercise Operator realm inheritance and cache_page_start().
 		$GLOBALS['user_auth_realm_filenames'] = [
@@ -239,48 +237,48 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 		$_SESSION                          = ['sess_user_id' => 9];
 		$GLOBALS['__cache_allowed_realms'] = [202];
 		$GLOBALS['__cache_current_page']   = 'cache_view.php';
-		$this->assertTrue(cache_page_start());
+		expect(cache_page_start())->toBeTrue();
 
 		$GLOBALS['__cache_current_page'] = 'cache_admin.php';
-		$this->assertFalse(cache_page_start());
+		expect(cache_page_start())->toBeFalse();
 		$_SESSION = [];
-	}
+	});
 
-	public function testRedisDriverErrorModesAndUnhealthyMariaDbDriver(): void {
+it('redis driver error modes and unhealthy maria db driver', function () {
 		// Stream factory failure.
 		$failConn = new RedisDriver('::1', 6379, false, 0, 1.0, null, 'cacti:', static fn () => false);
-		$this->assertFalse($failConn->ping());
-		$this->assertFalse($failConn->metrics()['healthy']);
-		$this->assertSame([], $failConn->getTagChecksums([]));
+		expect($failConn->ping())->toBeFalse();
+		expect($failConn->metrics()['healthy'])->toBeFalse();
+		expect($failConn->getTagChecksums([]))->toBe([]);
 
 		// AUTH non-OK failure.
 		$pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
-		$this->assertIsArray($pair);
+		expect($pair)->toBeArray();
 		fwrite($pair[1], "+NOPE\r\n");
 		$badAuth = new RedisDriver('127.0.0.1', 6379, false, 0, 1.0, 'pw', 'cacti:', static fn () => $pair[0]);
-		$this->assertFalse($badAuth->ping());
+		expect($badAuth->ping())->toBeFalse();
 		fclose($pair[1]);
 
 		// SELECT non-OK failure.
 		$pair2 = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
-		$this->assertIsArray($pair2);
+		expect($pair2)->toBeArray();
 		fwrite($pair2[1], "+NOPE\r\n");
 		$badSel = new RedisDriver('127.0.0.1', 6379, false, 3, 1.0, null, 'cacti:', static fn () => $pair2[0]);
-		$this->assertFalse($badSel->ping());
+		expect($badSel->ping())->toBeFalse();
 		fclose($pair2[1]);
 
 		// Unexpected RESP2 prefix byte and wrong-token atomic releaseLock (EVAL returns :0).
 		$pair3 = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
-		$this->assertIsArray($pair3);
+		expect($pair3)->toBeArray();
 		fwrite($pair3[1], ":0\r\n!bad\r\n");
 		$proto = new RedisDriver('127.0.0.1', 6379, false, 0, 1.0, null, 'cacti:', static fn () => $pair3[0]);
-		$this->assertFalse($proto->releaseLock('lk', 'mine'));
+		expect($proto->releaseLock('lk', 'mine'))->toBeFalse();
 
 		try {
 			$proto->getRaw('default', 'k');
 			$this->fail('Expected CacheException for invalid RESP2 prefix.');
 		} catch (CacheException $error) {
-			$this->assertStringContainsString('Unexpected RESP2 prefix', $error->getMessage());
+			expect($error->getMessage())->toContain('Unexpected RESP2 prefix');
 		} finally {
 			fclose($pair3[1]);
 		}
@@ -312,13 +310,13 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 			}
 		};
 		$mdb = new MariaDbDriver($deadDb);
-		$this->assertFalse($mdb->ping());
-		$this->assertFalse($mdb->metrics()['healthy']);
-		$this->assertFalse($mdb->delete('g', 'k'));
-		$this->assertFalse($mdb->releaseLock('lk', 'tok'));
-	}
+		expect($mdb->ping())->toBeFalse();
+		expect($mdb->metrics()['healthy'])->toBeFalse();
+		expect($mdb->delete('g', 'k'))->toBeFalse();
+		expect($mdb->releaseLock('lk', 'tok'))->toBeFalse();
+	});
 
-	public function testJsonCodecValidatorsQueueErrorsAndDashboardTables(): void {
+it('json codec validators queue errors and dashboard tables', function () {
 		try {
 			JsonCodec::decodeArray('{invalid');
 			$this->fail('Expected CacheException for malformed JSON.');
@@ -368,8 +366,8 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 		$cache->set('k', 'v', 60, 'devices');
 		$queue->enqueue('sync', ['a' => 1]);
 		$html = PagesRenderer::renderViewDashboard($cache->stats(), $queue->status());
-		$this->assertStringContainsString('devices', $html);
-		$this->assertStringContainsString('sync', $html);
+		expect($html)->toContain('devices');
+		expect($html)->toContain('sync');
 
 		// ConfigSchema non-string and non-int type errors.
 		$errs = ConfigSchema::validate([
@@ -377,6 +375,5 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 			'cache_xfetch_beta' => 'not-number',
 			'cache_key_prefix'  => 123,
 		]);
-		$this->assertCount(3, $errs);
-	}
-}
+		expect($errs)->toHaveCount(3);
+	});

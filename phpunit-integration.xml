@@ -11,7 +11,7 @@
     </php>
     <testsuites>
         <testsuite name="Plugin Cache Integration">
-            <directory>tests/Integration</directory>
+            <directory suffix="_test.php">tests/integration</directory>
         </testsuite>
     </testsuites>
 </phpunit>

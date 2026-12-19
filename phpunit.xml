@@ -11,9 +11,9 @@
     </php>
     <testsuites>
         <testsuite name="Plugin Cache Unit, Security, and Quality">
-            <directory>tests/Unit</directory>
-            <directory>tests/Security</directory>
-            <directory>tests/Quality</directory>
+            <directory suffix="_test.php">tests/unit</directory>
+            <directory suffix="_test.php">tests/security</directory>
+            <directory suffix="_test.php">tests/quality</directory>
         </testsuite>
     </testsuites>
     <source>
