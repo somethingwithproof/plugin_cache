@@ -8,6 +8,7 @@
     "ext-json": "*"
   },
   "require-dev": {
+    "pestphp/pest": "^3.8",
     "phpstan/phpstan": "^2.1",
     "phpunit/phpunit": "^11.5"
   },
@@ -18,15 +19,19 @@
   },
   "autoload-dev": {
     "psr-4": {
-      "Somethingwithproof\\Cache\\Tests\\": "tests/"
+      "Somethingwithproof\\Cache\\Tests\\": "tests/",
+      "Somethingwithproof\\Cache\\Tests\\Unit\\": "tests/unit/"
     }
   },
   "scripts": {
-    "test": "phpunit -c phpunit.xml",
+    "test": "pest -c phpunit.xml",
     "test:integration": "php tests/run-integration.php",
     "phpstan": "phpstan analyse -c phpstan.neon --memory-limit=1G --no-progress"
   },
   "config": {
+    "allow-plugins": {
+      "pestphp/pest-plugin": true
+    },
     "sort-packages": true
   }
 }

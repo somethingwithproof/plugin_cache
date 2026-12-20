@@ -20,7 +20,7 @@
 
 /*
  * Loads Cacti's cli_check.php in genuine top-level global scope before handing
- * control to PHPUnit 11.5 (whose --bootstrap runs inside a method scope where
+ * control to Pest (whose --bootstrap runs inside a method scope where
  * Cacti's top-level globals such as $database_* and $lang2locale would be local).
  */
 
@@ -43,12 +43,11 @@ if (is_string($previousCwd)) {
 	chdir($previousCwd);
 }
 
-require_once $pluginRoot . '/vendor/autoload.php';
-
-$phpunitArgs = array_merge(
-	['phpunit', '-c', $pluginRoot . '/phpunit-integration.xml'],
+$runner = $pluginRoot . '/vendor/bin/pest';
+$_SERVER['argv'] = array_merge(
+	[$runner, '-c', $pluginRoot . '/phpunit-integration.xml'],
 	array_slice($argv ?? [], 1)
 );
+$_SERVER['argc'] = count($_SERVER['argv']);
 
-$exitCode = (new \PHPUnit\TextUI\Application())->run($phpunitArgs);
-exit($exitCode);
+require $runner;
