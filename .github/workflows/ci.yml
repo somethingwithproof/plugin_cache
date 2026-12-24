@@ -87,14 +87,14 @@ jobs:
 
       - name: Run unit, security, and PHPDoc quality tests
         if: matrix.php != '8.4'
-        run: vendor/bin/phpunit -c phpunit.xml
+        run: vendor/bin/pest -c phpunit.xml
 
       - name: Run tests with pcov coverage and enforce 85% line floor
         if: matrix.php == '8.4'
         run: |
           set -euo pipefail
           mkdir -p coverage
-          php -d pcov.enabled=1 -d pcov.directory=. vendor/bin/phpunit -c phpunit.xml --coverage-clover coverage/clover.xml --coverage-text
+          php -d pcov.enabled=1 -d pcov.directory=. vendor/bin/pest -c phpunit.xml --coverage-clover coverage/clover.xml --coverage-text
           php -r '
             $xml = simplexml_load_file("coverage/clover.xml");
             if ($xml === false || !isset($xml->project->metrics)) {
