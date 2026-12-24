@@ -45,7 +45,7 @@ if (is_string($previousCwd)) {
 
 $runner = $pluginRoot . '/vendor/bin/pest';
 $_SERVER['argv'] = array_merge(
-	[$runner, '-c', $pluginRoot . '/phpunit-integration.xml'],
+	[$runner, '--configuration', $pluginRoot . '/phpunit-integration.xml'],
 	array_slice($argv ?? [], 1)
 );
 $_SERVER['argc'] = count($_SERVER['argv']);

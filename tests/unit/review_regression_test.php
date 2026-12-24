@@ -22,7 +22,6 @@ declare(strict_types=1);
 namespace Somethingwithproof\Cache\Tests\Unit;
 
 use Somethingwithproof\Cache\Cache\ApcuDriver;
-use Somethingwithproof\Cache\Cache\CacheDriver;
 use Somethingwithproof\Cache\Cache\CacheException;
 use Somethingwithproof\Cache\Cache\CacheKeyValidator;
 use Somethingwithproof\Cache\Cache\CacheService;
@@ -236,14 +235,11 @@ it('cache service samples clock after read rechecks early refresh and fences pub
 		});
 
 		// 1. Slow read crossing expiry boundary (100.990 -> 101.100) must treat expiresAt=101 as expired.
-		$slowReadDriver = new class ($inner, $now) implements CacheDriver {
+		$slowReadDriver = new class ($inner, $now) extends DelegatingCacheDriver {
 			public bool $advanceOnRead = false;
 
-			public function __construct(private readonly MemoryDriver $inner, private float &$now) {
-			}
-
-			public function name(): string {
-				return $this->inner->name();
+			public function __construct(MemoryDriver $inner, private float &$now) {
+				$this->inner = $inner;
 			}
 
 			public function getRaw(string $group, string $key): ?string {
@@ -254,62 +250,6 @@ it('cache service samples clock after read rechecks early refresh and fences pub
 				}
 
 				return $raw;
-			}
-
-			public function setRaw(string $group, string $key, string $payload, int $ttlSeconds, array $tags = []): bool {
-				return $this->inner->setRaw($group, $key, $payload, $ttlSeconds, $tags);
-			}
-
-			public function setRawIfLockHeld(string $group, string $key, string $payload, int $ttlSeconds, string $lockKey, string $token, array $tags = []): bool {
-				return $this->inner->setRawIfLockHeld($group, $key, $payload, $ttlSeconds, $lockKey, $token, $tags);
-			}
-
-			public function delete(string $group, string $key): bool {
-				return $this->inner->delete($group, $key);
-			}
-
-			public function deleteIfMatches(string $group, string $key, string $expectedPayload): bool {
-				return $this->inner->deleteIfMatches($group, $key, $expectedPayload);
-			}
-
-			public function flushGroup(string $group): int {
-				return $this->inner->flushGroup($group);
-			}
-
-			public function flushAll(): int {
-				return $this->inner->flushAll();
-			}
-
-			public function pruneExpired(?int $now = null): int {
-				return $this->inner->pruneExpired($now);
-			}
-
-			public function getTagChecksums(array $tags): array {
-				return $this->inner->getTagChecksums($tags);
-			}
-
-			public function incrementTags(array $tags): array {
-				return $this->inner->incrementTags($tags);
-			}
-
-			public function acquireLock(string $lockKey, string $token, int $ttlSeconds): bool {
-				return $this->inner->acquireLock($lockKey, $token, $ttlSeconds);
-			}
-
-			public function releaseLock(string $lockKey, string $token): bool {
-				return $this->inner->releaseLock($lockKey, $token);
-			}
-
-			public function groupCounts(): array {
-				return $this->inner->groupCounts();
-			}
-
-			public function metrics(): array {
-				return $this->inner->metrics();
-			}
-
-			public function ping(): bool {
-				return $this->inner->ping();
 			}
 		};
 
@@ -340,8 +280,7 @@ it('cache service samples clock after read rechecks early refresh and fences pub
 		// 2. Early-refresh branch rechecks envelope after acquiring lock and returns concurrent replacement.
 		$now                           = 200.0;
 		$slowReadDriver->advanceOnRead = false;
-		$earlyDriver                   = new class ($now) implements CacheDriver {
-			private MemoryDriver $inner;
+		$earlyDriver                   = new class ($now) extends DelegatingCacheDriver {
 			private bool $swapped = false;
 
 			public function __construct(private float &$now) {
@@ -352,46 +291,6 @@ it('cache service samples clock after read rechecks early refresh and fences pub
 
 			public function name(): string {
 				return 'memory';
-			}
-
-			public function getRaw(string $group, string $key): ?string {
-				return $this->inner->getRaw($group, $key);
-			}
-
-			public function setRaw(string $group, string $key, string $payload, int $ttlSeconds, array $tags = []): bool {
-				return $this->inner->setRaw($group, $key, $payload, $ttlSeconds, $tags);
-			}
-
-			public function setRawIfLockHeld(string $group, string $key, string $payload, int $ttlSeconds, string $lockKey, string $token, array $tags = []): bool {
-				return $this->inner->setRawIfLockHeld($group, $key, $payload, $ttlSeconds, $lockKey, $token, $tags);
-			}
-
-			public function delete(string $group, string $key): bool {
-				return $this->inner->delete($group, $key);
-			}
-
-			public function deleteIfMatches(string $group, string $key, string $expectedPayload): bool {
-				return $this->inner->deleteIfMatches($group, $key, $expectedPayload);
-			}
-
-			public function flushGroup(string $group): int {
-				return $this->inner->flushGroup($group);
-			}
-
-			public function flushAll(): int {
-				return $this->inner->flushAll();
-			}
-
-			public function pruneExpired(?int $now = null): int {
-				return $this->inner->pruneExpired($now);
-			}
-
-			public function getTagChecksums(array $tags): array {
-				return $this->inner->getTagChecksums($tags);
-			}
-
-			public function incrementTags(array $tags): array {
-				return $this->inner->incrementTags($tags);
 			}
 
 			public function acquireLock(string $lockKey, string $token, int $ttlSeconds): bool {
@@ -405,18 +304,6 @@ it('cache service samples clock after read rechecks early refresh and fences pub
 				}
 
 				return $ok;
-			}
-
-			public function releaseLock(string $lockKey, string $token): bool {
-				return $this->inner->releaseLock($lockKey, $token);
-			}
-
-			public function groupCounts(): array {
-				return $this->inner->groupCounts();
-			}
-
-			public function metrics(): array {
-				return $this->inner->metrics();
 			}
 
 			public function ping(): bool {
@@ -491,10 +378,11 @@ it('cache service samples clock after read rechecks early refresh and fences pub
 		$raceMem         = new MemoryDriver(50, static function () use (&$now): int {
 			return (int) floor($now);
 		});
-		$raceProxyDriver = new class ($raceMem) implements CacheDriver {
+		$raceProxyDriver = new class ($raceMem) extends DelegatingCacheDriver {
 			public bool $swapOnGet = false;
 
-			public function __construct(private readonly MemoryDriver $inner) {
+			public function __construct(MemoryDriver $inner) {
+				$this->inner = $inner;
 			}
 
 			public function name(): string {
@@ -511,58 +399,6 @@ it('cache service samples clock after read rechecks early refresh and fences pub
 				}
 
 				return $raw;
-			}
-
-			public function setRaw(string $group, string $key, string $payload, int $ttlSeconds, array $tags = []): bool {
-				return $this->inner->setRaw($group, $key, $payload, $ttlSeconds, $tags);
-			}
-
-			public function setRawIfLockHeld(string $group, string $key, string $payload, int $ttlSeconds, string $lockKey, string $token, array $tags = []): bool {
-				return $this->inner->setRawIfLockHeld($group, $key, $payload, $ttlSeconds, $lockKey, $token, $tags);
-			}
-
-			public function delete(string $group, string $key): bool {
-				return $this->inner->delete($group, $key);
-			}
-
-			public function deleteIfMatches(string $group, string $key, string $expectedPayload): bool {
-				return $this->inner->deleteIfMatches($group, $key, $expectedPayload);
-			}
-
-			public function flushGroup(string $group): int {
-				return $this->inner->flushGroup($group);
-			}
-
-			public function flushAll(): int {
-				return $this->inner->flushAll();
-			}
-
-			public function pruneExpired(?int $now = null): int {
-				return $this->inner->pruneExpired($now);
-			}
-
-			public function getTagChecksums(array $tags): array {
-				return $this->inner->getTagChecksums($tags);
-			}
-
-			public function incrementTags(array $tags): array {
-				return $this->inner->incrementTags($tags);
-			}
-
-			public function acquireLock(string $lockKey, string $token, int $ttlSeconds): bool {
-				return $this->inner->acquireLock($lockKey, $token, $ttlSeconds);
-			}
-
-			public function releaseLock(string $lockKey, string $token): bool {
-				return $this->inner->releaseLock($lockKey, $token);
-			}
-
-			public function groupCounts(): array {
-				return $this->inner->groupCounts();
-			}
-
-			public function metrics(): array {
-				return $this->inner->metrics();
 			}
 
 			public function ping(): bool {
